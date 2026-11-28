@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [0.16.0] - 2026-11-28
+
 ### ✨ New Features
 
 - **Versioning settings**: Press `v` in the folder list to set a folder's versioning to Off, Trash can, Simple or Staggered, with that type's limits. The form shows where the versions are stored on this machine
@@ -21,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The preview's top title names the view and the scroll keys; its bottom border lists the keys that apply to the file, such as `[/]: newer/older`, `d: diff`, `r: raw`, `u: restore`, `o: open` and `Shift+↑↓: next/prev file`
 - The Syncthing log moved from `v` to `L`
+- The active filter stands out: its key is highlighted in the legend and its name in the status bar
 - The status bar's activity times read `5m ago` instead of `5 min ago`, and `Shared with 3 devices` reads `3 devices`
 
 ### 🐛 Bug Fixes

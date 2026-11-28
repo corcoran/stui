@@ -251,7 +251,7 @@ Inside the file preview popup:
 
 **Versions Filter** (when `v` is on in the breadcrumbs):
 - Shows files with saved versions, the directories that contain them, and 👻 rows for files deleted from disk whose versions remain
-- `Enter` / `?` on a 👻 row previews its newest version; `d`, `i`, `I`, `o` and `u` warn instead, and `c` copies the version's path
+- `Enter` / `?` on a 👻 row previews its newest version, `u` restores it (a 👻 file at once, a 👻 folder after a confirmation), `c` copies the version's path, and `d`, `i`, `I` and `o` warn
 - Status bar shows "Filter: Versions"
 - Starting a search or the out-of-sync filter turns it off, and the reverse
 
@@ -323,11 +323,11 @@ Stui is designed for **monitoring and file-level operations**, not initial setup
 | Category | Missing Features (that Web UI CAN do) | Impact |
 |----------|-----------------|--------|
 | **Device Management** | Add/remove/edit devices, configure device settings (compression, rate limits, introducer), view device IDs | Cannot set up or manage sync relationships |
-| **Folder Setup** | Create/delete folders, edit folder settings (path, label, versioning, intervals, pull order), share folders with devices | Cannot configure new sync folders; for existing folders stui only pauses, changes type and sets the group |
-| **Versioning** | Enable/configure versioning schemes (Simple/Staggered/Trashcan/External), browse version history, restore old versions | No access to file version history or recovery |
+| **Folder Setup** | Create/delete folders, edit folder settings (path, label, intervals, pull order), share folders with devices | Cannot configure new sync folders; for existing folders stui only pauses, changes type, sets the group and sets versioning |
+| **Versioning** | Configure External versioning, the versions folder and the cleanup interval; restore a folder from versions older than the newest | stui sets Off, Trash can, Simple and Staggered with their limits, and lists, diffs, restores and undeletes versions |
 | **System Configuration** | GUI settings (authentication, theme), connection settings (listen addresses, NAT, UPnP), global bandwidth limits, discovery/relay toggles | Cannot configure Syncthing's network or system behavior |
 | **Advanced Ignore Patterns** | Direct `.stignore` editing with complex patterns, pattern validation/help | Limited to adding/removing individual files only |
-| **Diagnostics & Monitoring** | Syncthing logs, failed items view | Limited troubleshooting capabilities |
+| **Diagnostics & Monitoring** | Failed items view | Syncthing's log is in stui (`L`), the list of failed items is not |
 | **System Control** | Restart/shutdown Syncthing, API key management | Must use command line for system administration |
 
 **What Stui DOES Better Than Web UI:**
@@ -335,6 +335,7 @@ Stui is designed for **monitoring and file-level operations**, not initial setup
 - Real-time sync state monitoring with visual indicators
 - Fast keyboard-driven navigation and search
 - Terminal-native file previews (text, rendered Markdown, JSON, CSV tables, archive listings, gzip contents, images, ANSI art)
+- Saved versions shown next to the files they belong to, with diffs and one-key restore and undelete
 
 ## Contributing
 

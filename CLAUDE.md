@@ -421,7 +421,7 @@ Display visual indicators for file/folder states following `<file|dir><status>` 
 - `t`: Toggle info display (Off → TimestampOnly → TimestampAndSize → Off)
 - `p`: Pause/resume folder (folder view only, with confirmation)
 - `v` (breadcrumb view): **Versions filter** - only files with saved versions, their directories and `👻` rows for files that exist only as saved versions; counts show as ` ⏪N` after names whatever the filter. Warns for Off and External versioning and for paused folders. Mutually exclusive with search and the out-of-sync filter. On a deleted row `d`, `i`, `I`, `o` warn and `u` restores: a 👻 file's newest version at once, a 👻 folder's files after a `Restore folder` confirmation (a row already restoring toasts instead). The legend reads `u:Undelete` (deleted locally), `u:Restore version` (👻 file) or `u:Restore {n} files` (👻 folder). Syncthing saves versions only for changes from other devices and never for empty folders; `c` copies the version's path, `Enter`/`?` preview the newest version. `v` in the folder view is the versioning menu
-- `u` (breadcrumb view): **Undelete** a file deleted locally in a Receive Only folder (shown 📄❌ "Deleted locally"); `u:Undelete` appears in the legend only for such a file
+- `u` (breadcrumb view): **Undelete** a file deleted locally in a Receive Only folder (shown 📄❌ "Deleted locally"); `u:Undelete` appears in the legend for such a file; 👻 rows in the versions filter get `u:Restore version` or `u:Restore {n} files` (see `v`)
 - `u` (folder view): **Folder Update History** - Shows recent file updates for the selected folder with lazy-loading pagination
   - Loads files in batches of 100 as you scroll
   - Auto-loads when within 10 items of bottom
