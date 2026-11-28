@@ -278,7 +278,18 @@ pub struct RestoreInFlight {
     pub path: String,
     pub name: String,
     pub saved: String,
+    pub version_time: String,
     pub trash_can_nested: bool,
+}
+
+/// The open preview's sync details are to be fetched again once the rescan after a restore
+/// has returned
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewDetailsRefetch {
+    pub folder_id: String,
+    pub path: String,
+    /// A rescan of the folder has returned
+    pub rescanned: bool,
 }
 
 /// Out-of-sync filter state for breadcrumb view

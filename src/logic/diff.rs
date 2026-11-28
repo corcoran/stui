@@ -5,10 +5,11 @@ use crate::logic::preview_rows::wrap_rows;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use similar::{ChangeTag, TextDiff};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 
-/// Longest the line diff may run before it settles for a coarser result.
+/// Longest the whole diff, lines and changed words, may run before it settles for a coarser
+/// result.
 pub const DIFF_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,8 +67,9 @@ pub fn diff_rows(
     if old == new {
         return Vec::new();
     }
+    let deadline = Instant::now() + timeout;
     let diff = TextDiff::configure()
-        .timeout(timeout)
+        .deadline(deadline)
         .diff_lines(old.as_str(), new.as_str());
     let mut rows = vec![
         header(format!("--- {old_label}")),
@@ -96,7 +98,7 @@ pub fn diff_rows(
             )],
         });
         for op in &group {
-            for change in diff.iter_inline_changes(op) {
+            for change in diff.iter_inline_changes_deadline(op, Some(deadline)) {
                 let kind = match change.tag() {
                     ChangeTag::Equal => DiffRowKind::Context,
                     ChangeTag::Delete => DiffRowKind::Removed,
@@ -397,6 +399,44 @@ mod tests {
         let new_seen: Vec<usize> = r.iter().filter_map(|row| row.new_line).collect();
         assert_eq!(old_seen, (1..=2000).collect::<Vec<_>>());
         assert_eq!(new_seen, (1..=2000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_diff_holds_one_deadline() {
+        const WORDS: [&str; 40] = [
+            "a", "be", "cat", "dog", "eel", "fox", "gnu", "hen", "ink", "jam", "kit", "log", "map",
+            "net", "oak", "pen", "quo", "rat", "sun", "tea", "urn", "van", "web", "xi", "yak",
+            "zip", "ant", "bee", "cow", "den", "elk", "fig", "gum", "hat", "ivy", "jar", "key",
+            "lid", "mud", "nut",
+        ];
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut old = String::new();
+        let mut new = String::new();
+        for _ in 0..6 {
+            let tokens: Vec<&str> = (0..80_000).map(|_| WORDS[(next() % 40) as usize]).collect();
+            let mut shuffled = tokens.clone();
+            for i in (1..shuffled.len()).rev() {
+                shuffled.swap(i, (next() % (i as u64 + 1)) as usize);
+            }
+            old.push_str(&tokens.join(" "));
+            old.push_str("\nsame\n");
+            new.push_str(&shuffled.join(" "));
+            new.push_str("\nsame\n");
+        }
+        let start = std::time::Instant::now();
+        let r = diff_rows(&old, &new, "o", "n", Duration::from_millis(200));
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(2500), "took {elapsed:?}");
+        let old_seen: Vec<usize> = r.iter().filter_map(|row| row.old_line).collect();
+        let new_seen: Vec<usize> = r.iter().filter_map(|row| row.new_line).collect();
+        assert_eq!(old_seen, (1..=12).collect::<Vec<_>>());
+        assert_eq!(new_seen, (1..=12).collect::<Vec<_>>());
     }
 
     // ========================================

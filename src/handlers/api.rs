@@ -738,6 +738,15 @@ pub fn handle_api_response(app: &mut App, response: ApiResponse) {
             success,
             error,
         } => {
+            if let Some(refetch) = app
+                .model
+                .ui
+                .preview_details_refetch
+                .as_mut()
+                .filter(|r| r.folder_id == folder_id)
+            {
+                refetch.rescanned = true;
+            }
             let now = std::time::Instant::now();
             app.model.pending.start_deadlines(&folder_id, now);
             let ignore_changes: Vec<String> = app

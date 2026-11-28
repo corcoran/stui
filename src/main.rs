@@ -1161,6 +1161,7 @@ where
         app.poll_system_log();
         app.poll_folder_versions(std::time::Instant::now());
         app.load_pending_preview_entry().await;
+        app.load_pending_preview_details().await;
 
         // Refresh device/system status periodically (less frequently than folder stats)
         // System status every 30 seconds, connection stats every 2-3 seconds

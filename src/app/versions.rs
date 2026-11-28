@@ -12,7 +12,9 @@ use crate::logic::versions::{
     FilteredLevel, filter_level, listable, newest_first, sort_rows, version_paths,
 };
 use crate::model::syncthing::ConnectionState;
-use crate::model::types::{ConfirmAction, PreviewVersions, RestoreInFlight, VersionsFilterState};
+use crate::model::types::{
+    ConfirmAction, PreviewDetailsRefetch, PreviewVersions, RestoreInFlight, VersionsFilterState,
+};
 use crate::services::api::{ApiRequest, RestoreOutcome};
 
 /// Wait after a change before refetching, so a burst of finished items costs one request
@@ -514,6 +516,7 @@ impl App {
             path: path.clone(),
             name: name.clone(),
             saved: saved.clone(),
+            version_time: version_time.clone(),
             trash_can_nested: *trash_can_nested,
         });
         let _ = self.api_tx.send(ApiRequest::RestoreVersion {
@@ -526,7 +529,8 @@ impl App {
     /// End the restore of `path` in `folder_id` and return it; `None` when it isn't the one
     /// in flight. Restored rescans the path, refetches the folder's versions and moves an open
     /// preview of the file to Current. Gone refetches the versions and moves an open preview
-    /// with a current file to Current. Failed does nothing more.
+    /// with a current file to Current. Failed rescans the path and refetches the versions but
+    /// leaves the preview as it is.
     pub fn finish_restore(
         &mut self,
         folder_id: &str,
@@ -539,6 +543,8 @@ impl App {
             .restore_in_flight
             .take_if(|f| f.folder_id == folder_id && f.path == path)?;
         if matches!(outcome, RestoreOutcome::Failed(_)) {
+            self.rescan_paths(folder_id, vec![path.to_string()]);
+            self.request_folder_versions(folder_id);
             return Some(flight);
         }
         let restored = matches!(outcome, RestoreOutcome::Restored);
@@ -546,14 +552,16 @@ impl App {
             self.rescan_paths(folder_id, vec![path.to_string()]);
         }
         self.request_folder_versions(folder_id);
-        let Some(versions) = self
+        let Some(popup) = self
             .model
             .ui
             .file_info_popup
             .as_mut()
             .filter(|p| p.folder_id == folder_id && p.file_path == path)
-            .and_then(|p| p.versions.as_mut())
         else {
+            return Some(flight);
+        };
+        let Some(versions) = popup.versions.as_mut() else {
             return Some(flight);
         };
         if !restored && !versions.has_current {
@@ -561,6 +569,23 @@ impl App {
         }
         versions.has_current = true;
         versions.selected = None;
+        if restored {
+            let restored_entry = versions
+                .entries
+                .iter()
+                .find(|v| v.version_time == flight.version_time)
+                .map(|v| (v.size, v.mod_time.clone()));
+            if let Some((size, mod_time)) = restored_entry {
+                popup.browse_item.size = size;
+                popup.browse_item.mod_time = mod_time;
+            }
+            popup.file_details = None;
+            self.model.ui.preview_details_refetch = Some(PreviewDetailsRefetch {
+                folder_id: folder_id.to_string(),
+                path: path.to_string(),
+                rescanned: false,
+            });
+        }
         self.model.ui.preview_reload_pending = true;
         if restored {
             let nav = &mut self.model.navigation;
@@ -581,6 +606,46 @@ impl App {
     pub async fn load_pending_preview_entry(&mut self) {
         if std::mem::take(&mut self.model.ui.preview_reload_pending) {
             self.load_preview_entry().await;
+        }
+    }
+
+    /// Fetch the preview's sync details once the rescan after a restore has returned, since
+    /// only then do they describe the restored file. Dropped when the preview moved on.
+    pub async fn load_pending_preview_details(&mut self) {
+        if !self
+            .model
+            .ui
+            .preview_details_refetch
+            .as_ref()
+            .is_some_and(|r| r.rescanned)
+        {
+            return;
+        }
+        let Some(refetch) = self.model.ui.preview_details_refetch.take() else {
+            return;
+        };
+        let shows_file = self
+            .model
+            .ui
+            .file_info_popup
+            .as_ref()
+            .is_some_and(|p| p.folder_id == refetch.folder_id && p.file_path == refetch.path);
+        if !shows_file {
+            return;
+        }
+        let details = self
+            .client
+            .get_file_info(&refetch.folder_id, &refetch.path)
+            .await
+            .ok();
+        if let Some(popup) = self
+            .model
+            .ui
+            .file_info_popup
+            .as_mut()
+            .filter(|p| p.folder_id == refetch.folder_id && p.file_path == refetch.path)
+        {
+            popup.file_details = details;
         }
     }
 
@@ -3064,7 +3129,7 @@ mod tests {
             "notes.md",
             RestoreOutcome::Failed("folder is paused".to_string()),
         );
-        assert_eq!(follow_ups(&mut rx), (vec![], 0));
+        assert_eq!(follow_ups(&mut rx), (vec![vec!["notes.md".to_string()]], 1));
         assert!(app.model.ui.restore_in_flight.is_none());
         assert_eq!(entry(&app), Some(0));
         assert!(!app.model.ui.preview_reload_pending);
@@ -3081,6 +3146,7 @@ mod tests {
             path: "sub/inner.md".to_string(),
             name: "inner.md".to_string(),
             saved: "Nov 26 09:12".to_string(),
+            version_time: NEWER.to_string(),
             trash_can_nested: true,
         });
         restored(
@@ -3161,5 +3227,150 @@ mod tests {
         assert_eq!(content(&app), Ok("other old\n"));
         assert_eq!(popup(&app).scroll_offset, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ========================================
+    // METADATA AFTER A RESTORE
+    // ========================================
+
+    const FILE_INFO: &str = r#"{"local":{"sequence":7},"global":{"sequence":7},"availability":[]}"#;
+
+    fn empty_details() -> crate::api::FileDetails {
+        crate::api::FileDetails {
+            local: None,
+            global: None,
+            availability: vec![],
+        }
+    }
+
+    fn refetch(rescanned: bool) -> crate::model::types::PreviewDetailsRefetch {
+        crate::model::types::PreviewDetailsRefetch {
+            folder_id: "docs".to_string(),
+            path: "notes.md".to_string(),
+            rescanned,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_restore_takes_size_and_mod_time_of_version() {
+        let (mut app, mut rx, dir) = versioned_folder("rmeta", &[(NEWER_FILE, b"newest\n")]);
+        restoring(&mut app, &mut rx, "notes.md").await;
+        let state = app.model.ui.file_info_popup.as_mut().unwrap();
+        state.browse_item.size = 99;
+        state.file_details = Some(empty_details());
+        let version = &mut state.versions.as_mut().unwrap().entries[0];
+        assert_eq!(version.version_time, NEWER);
+        version.size = 10;
+        version.mod_time = "2026-11-26T09:12:00Z".to_string();
+
+        restored(&mut app, "notes.md", RestoreOutcome::Restored);
+        let state = popup(&app);
+        assert_eq!(state.browse_item.size, 10);
+        assert_eq!(state.browse_item.mod_time, "2026-11-26T09:12:00Z");
+        assert!(state.file_details.is_none());
+        assert_eq!(app.model.ui.preview_details_refetch, Some(refetch(false)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_gone_and_failed_leave_metadata() {
+        for outcome in [
+            RestoreOutcome::Gone,
+            RestoreOutcome::Failed("no".to_string()),
+        ] {
+            let (mut app, mut rx, dir) = versioned_folder("rmetakeep", &[(NEWER_FILE, b"n\n")]);
+            restoring(&mut app, &mut rx, "notes.md").await;
+            let state = app.model.ui.file_info_popup.as_mut().unwrap();
+            state.browse_item.size = 99;
+            state.browse_item.mod_time = "2026-01-01T00:00:00Z".to_string();
+            state.file_details = Some(empty_details());
+            let selected = state.versions.as_ref().unwrap().selected;
+            let failed = matches!(outcome, RestoreOutcome::Failed(_));
+
+            restored(&mut app, "notes.md", outcome);
+            let (rescans, fetches) = follow_ups(&mut rx);
+            assert_eq!(
+                rescans,
+                if failed {
+                    vec![vec!["notes.md".to_string()]]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(fetches, 1);
+            let state = popup(&app);
+            if failed {
+                assert_eq!(state.versions.as_ref().unwrap().selected, selected);
+            }
+            assert_eq!(state.browse_item.size, 99);
+            assert_eq!(state.browse_item.mod_time, "2026-01-01T00:00:00Z");
+            assert!(state.file_details.is_some());
+            assert!(app.model.ui.preview_details_refetch.is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn rescan_reply(app: &mut App, folder_id: &str) {
+        handle_api_response(
+            app,
+            ApiResponse::RescanResult {
+                folder_id: folder_id.to_string(),
+                success: true,
+                error: None,
+            },
+        );
+    }
+
+    #[test]
+    fn test_rescan_reply_marks_preview_details_rescanned() {
+        let (mut app, _rx) = setup();
+        app.model.ui.preview_details_refetch = Some(refetch(false));
+        rescan_reply(&mut app, "other");
+        assert_eq!(app.model.ui.preview_details_refetch, Some(refetch(false)));
+        rescan_reply(&mut app, "docs");
+        assert_eq!(app.model.ui.preview_details_refetch, Some(refetch(true)));
+    }
+
+    #[tokio::test]
+    async fn test_preview_details_fetched_after_rescan() {
+        let url = crate::test_http::spawn_json_stub(FILE_INFO).await;
+        let (mut app, _rx) = crate::test_support::create_test_app_at(&url);
+        app.model.ui.file_info_popup = Some(FileInfoPopupState {
+            folder_id: "docs".to_string(),
+            file_path: "notes.md".to_string(),
+            browse_item: file_item("notes.md"),
+            file_details: None,
+            file_content: Ok(String::new()),
+            exists_on_disk: true,
+            is_binary: false,
+            is_image: false,
+            art: None,
+            archive: None,
+            gzip: None,
+            rendered_rows: None,
+            scroll_offset: 0,
+            raw_view: false,
+            versions: None,
+            diff: None,
+            show_diff: true,
+        });
+
+        app.model.ui.preview_details_refetch = Some(refetch(false));
+        app.load_pending_preview_details().await;
+        assert!(popup(&app).file_details.is_none());
+        assert_eq!(app.model.ui.preview_details_refetch, Some(refetch(false)));
+
+        app.model.ui.preview_details_refetch = Some(refetch(true));
+        app.load_pending_preview_details().await;
+        assert!(app.model.ui.preview_details_refetch.is_none());
+        let details = popup(&app).file_details.as_ref().expect("details");
+        assert_eq!(details.local.as_ref().unwrap().sequence, 7);
+
+        app.model.ui.file_info_popup.as_mut().unwrap().file_details = None;
+        app.model.ui.file_info_popup.as_mut().unwrap().file_path = "other.md".to_string();
+        app.model.ui.preview_details_refetch = Some(refetch(true));
+        app.load_pending_preview_details().await;
+        assert!(app.model.ui.preview_details_refetch.is_none());
+        assert!(popup(&app).file_details.is_none());
     }
 }

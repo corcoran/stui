@@ -383,6 +383,11 @@ pub fn render(f: &mut Frame, app: &mut App) {
             .system_status
             .as_ref()
             .map(|s| s.my_id.as_str());
+        let status = dialogs::PreviewStatus::of(
+            state,
+            app.model.ui.preview_details_refetch.as_ref(),
+            app.model.ui.restore_in_flight.is_some(),
+        );
         dialogs::render_file_info(
             f,
             state,
@@ -392,6 +397,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
             app.model.ui.image_font_size,
             &mut app.image_state_map,
             app.model.ui.vim_mode,
+            status,
         );
     }
 

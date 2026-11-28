@@ -328,6 +328,29 @@ fn preview_message_text(msg: &str) -> String {
     }
 }
 
+/// What the popup shows while a restore settles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreviewStatus {
+    /// Sync details are being fetched again for this file
+    pub loading_details: bool,
+    /// A restore is running
+    pub restoring: bool,
+}
+
+impl PreviewStatus {
+    pub fn of(
+        state: &FileInfoPopupState,
+        refetch: Option<&crate::model::types::PreviewDetailsRefetch>,
+        restoring: bool,
+    ) -> Self {
+        Self {
+            loading_details: refetch
+                .is_some_and(|r| r.folder_id == state.folder_id && r.path == state.file_path),
+            restoring,
+        }
+    }
+}
+
 /// Render the file information popup with metadata and preview
 #[allow(clippy::too_many_arguments)]
 pub fn render_file_info(
@@ -339,6 +362,7 @@ pub fn render_file_info(
     image_font_size: Option<(u16, u16)>,
     image_state_map: &mut std::collections::HashMap<String, crate::ImagePreviewState>,
     vim_mode: bool,
+    status: PreviewStatus,
 ) {
     // Calculate centered area (90% width, 90% height)
     let area = f.area();
@@ -391,6 +415,7 @@ pub fn render_file_info(
         my_device_id,
         icon_renderer,
         image_state_map,
+        status.loading_details,
     );
 
     // Render preview column
@@ -401,6 +426,7 @@ pub fn render_file_info(
         image_font_size,
         image_state_map,
         vim_mode,
+        status.restoring,
     );
 }
 
@@ -475,6 +501,7 @@ fn render_metadata_column(
     my_device_id: Option<&str>,
     icon_renderer: &IconRenderer,
     image_state_map: &mut std::collections::HashMap<String, crate::ImagePreviewState>,
+    loading_details: bool,
 ) {
     let mut lines = vec![];
     let deleted = state.versions.as_ref().is_some_and(|v| !v.has_current);
@@ -631,6 +658,8 @@ fn render_metadata_column(
         lines.push(Line::from(Span::styled(
             if deleted {
                 "Deleted; only saved versions remain"
+            } else if loading_details {
+                "Loading sync details…"
             } else {
                 "API details not available"
             },
@@ -681,9 +710,10 @@ fn render_preview_column(
     image_font_size: Option<(u16, u16)>,
     image_state_map: &mut std::collections::HashMap<String, crate::ImagePreviewState>,
     vim_mode: bool,
+    restoring: bool,
 ) {
     let prefix = version_prefix(state);
-    let actions = preview_actions(state, vim_mode);
+    let actions = preview_actions(state, vim_mode, restoring);
     let bottom = |width: u16| {
         crate::logic::formatting::join_fitting(&actions, " · ", (width as usize).saturating_sub(2))
     };
@@ -1170,7 +1200,7 @@ fn preview_title(
 }
 
 /// The keys that act on the previewed file now, in the order the bottom border lists them.
-fn preview_actions(state: &FileInfoPopupState, vim_mode: bool) -> Vec<String> {
+fn preview_actions(state: &FileInfoPopupState, vim_mode: bool, restoring: bool) -> Vec<String> {
     let mut actions = Vec::new();
     if let Some(versions) = &state.versions
         && versions.entries.len() + usize::from(versions.has_current) >= 2
@@ -1194,10 +1224,11 @@ fn preview_actions(state: &FileInfoPopupState, vim_mode: bool) -> Vec<String> {
             "r: raw".to_string()
         });
     }
-    if state
-        .versions
-        .as_ref()
-        .is_some_and(|v| v.selected.is_some())
+    if !restoring
+        && state
+            .versions
+            .as_ref()
+            .is_some_and(|v| v.selected.is_some())
     {
         actions.push("R: restore".to_string());
     }
@@ -1345,7 +1376,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut images = std::collections::HashMap::new();
         terminal
-            .draw(|f| render_preview_column(f, f.area(), state, None, &mut images, false))
+            .draw(|f| render_preview_column(f, f.area(), state, None, &mut images, false, false))
             .unwrap();
         let buf = terminal.backend().buffer().clone();
         (0..buf.area.height)
@@ -1612,12 +1643,34 @@ mod tests {
         width: u16,
         height: u16,
     ) -> Vec<String> {
+        render_popup_rows_with(state, PreviewStatus::default(), vim_mode, width, height)
+    }
+
+    fn render_popup_rows_with(
+        state: &mut FileInfoPopupState,
+        status: PreviewStatus,
+        vim_mode: bool,
+        width: u16,
+        height: u16,
+    ) -> Vec<String> {
         use crate::ui::icons::{IconMode, IconTheme};
         let icons = IconRenderer::new(IconMode::Emoji, IconTheme::default());
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut images = std::collections::HashMap::new();
         terminal
-            .draw(|f| render_file_info(f, state, &[], None, &icons, None, &mut images, vim_mode))
+            .draw(|f| {
+                render_file_info(
+                    f,
+                    state,
+                    &[],
+                    None,
+                    &icons,
+                    None,
+                    &mut images,
+                    vim_mode,
+                    status,
+                )
+            })
             .unwrap();
         let buf = terminal.backend().buffer().clone();
         (0..buf.area.height)
@@ -1694,6 +1747,7 @@ mod tests {
                     None,
                     &mut images,
                     false,
+                    PreviewStatus::default(),
                 )
             })
             .unwrap();
@@ -1812,7 +1866,19 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         let mut images = std::collections::HashMap::new();
         terminal
-            .draw(|f| render_file_info(f, &mut state, &[], None, &icons, None, &mut images, false))
+            .draw(|f| {
+                render_file_info(
+                    f,
+                    &mut state,
+                    &[],
+                    None,
+                    &icons,
+                    None,
+                    &mut images,
+                    false,
+                    PreviewStatus::default(),
+                )
+            })
             .unwrap();
         let buf = terminal.backend().buffer().clone();
         let rows: Vec<String> = (0..buf.area.height)
@@ -1833,7 +1899,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
         let mut images = std::collections::HashMap::new();
         terminal
-            .draw(|f| render_preview_column(f, f.area(), state, None, &mut images, false))
+            .draw(|f| render_preview_column(f, f.area(), state, None, &mut images, false, false))
             .unwrap();
         terminal.backend().buffer()[(x, y)].style()
     }
@@ -1919,6 +1985,7 @@ mod tests {
                         None,
                         &mut images,
                         vim_mode,
+                        PreviewStatus::default(),
                     )
                 })
                 .unwrap();
@@ -2096,6 +2163,43 @@ mod tests {
         let text = render_popup_rows(&mut state, false, 120, 40).join("\n");
         let expected = format!("  {:<16}{:>8}", "Current", "2.10 KB");
         assert!(text.contains(&expected), "{text}");
+    }
+
+    #[test]
+    fn test_loading_sync_details_while_a_refetch_waits() {
+        let loading = PreviewStatus {
+            loading_details: true,
+            restoring: false,
+        };
+        let mut state = popup("a.txt", "hello", false);
+        let shown = render_popup_rows_with(&mut state, loading, false, 120, 40);
+        assert!(shows(&shown, "Loading sync details…"), "{shown:?}");
+        assert!(!shows(&shown, "API details not available"), "{shown:?}");
+        let shown = render_popup_rows(&mut state, false, 120, 40);
+        assert!(shows(&shown, "API details not available"), "{shown:?}");
+        assert!(!shows(&shown, "Loading sync details…"), "{shown:?}");
+    }
+
+    #[test]
+    fn test_status_matches_refetch_to_the_popup_file() {
+        use crate::model::types::PreviewDetailsRefetch;
+        let state = popup("a.txt", "hello", false);
+        let refetch = |path: &str| PreviewDetailsRefetch {
+            folder_id: state.folder_id.clone(),
+            path: path.to_string(),
+            rescanned: false,
+        };
+        assert!(PreviewStatus::of(&state, Some(&refetch(&state.file_path)), false).loading_details);
+        assert!(!PreviewStatus::of(&state, Some(&refetch("other.txt")), false).loading_details);
+        assert!(!PreviewStatus::of(&state, None, false).loading_details);
+        assert!(PreviewStatus::of(&state, None, true).restoring);
+    }
+
+    #[test]
+    fn test_restore_hint_hidden_while_a_restore_runs() {
+        let state = with_versions(2, Some(0), false);
+        assert!(preview_actions(&state, false, false).contains(&"R: restore".to_string()));
+        assert!(!preview_actions(&state, false, true).contains(&"R: restore".to_string()));
     }
 
     #[test]
@@ -2318,7 +2422,19 @@ mod tests {
             crate::ui::icons::IconTheme::default(),
         );
         terminal
-            .draw(|f| render_file_info(f, &mut state, &[], None, &icons, None, &mut images, false))
+            .draw(|f| {
+                render_file_info(
+                    f,
+                    &mut state,
+                    &[],
+                    None,
+                    &icons,
+                    None,
+                    &mut images,
+                    false,
+                    PreviewStatus::default(),
+                )
+            })
             .unwrap();
         let buf = terminal.backend().buffer().clone();
         let text: String = (0..buf.area.height)
@@ -2348,11 +2464,11 @@ mod tests {
     fn test_actions_of_a_plain_file() {
         let state = popup("notes.txt", "text", false);
         assert_eq!(
-            preview_actions(&state, false),
+            preview_actions(&state, false, false),
             strs(&["o: open", "Shift+↑↓: next/prev file"])
         );
         assert_eq!(
-            preview_actions(&state, true),
+            preview_actions(&state, true, false),
             strs(&["o: open", "J/K: next/prev file"])
         );
     }
@@ -2361,7 +2477,7 @@ mod tests {
     fn test_actions_of_a_rendered_file_on_current() {
         let state = versioned("a.md", 1, None);
         assert_eq!(
-            preview_actions(&state, false),
+            preview_actions(&state, false, false),
             strs(&[
                 "[/]: newer/older",
                 "r: raw",
@@ -2371,17 +2487,17 @@ mod tests {
         );
         let mut raw = versioned("a.md", 1, None);
         raw.raw_view = true;
-        assert!(preview_actions(&raw, false).contains(&"r: rendered".to_string()));
+        assert!(preview_actions(&raw, false, false).contains(&"r: rendered".to_string()));
         let mut json = versioned("a.json", 1, None);
         json.raw_view = true;
-        assert!(preview_actions(&json, false).contains(&"r: formatted".to_string()));
+        assert!(preview_actions(&json, false, false).contains(&"r: formatted".to_string()));
     }
 
     #[test]
     fn test_actions_with_a_diff_shown() {
         let state = diffed("a.txt", some_rows(), true);
         assert_eq!(
-            preview_actions(&state, false),
+            preview_actions(&state, false, false),
             strs(&[
                 "[/]: newer/older",
                 "d: contents",
@@ -2395,7 +2511,7 @@ mod tests {
     fn test_actions_of_a_version_showing_contents() {
         let state = diffed("a.md", some_rows(), false);
         assert_eq!(
-            preview_actions(&state, false),
+            preview_actions(&state, false, false),
             strs(&[
                 "[/]: newer/older",
                 "d: diff",
@@ -2413,7 +2529,7 @@ mod tests {
         versions.entries.truncate(1);
         versions.has_current = false;
         assert_eq!(
-            preview_actions(&state, false),
+            preview_actions(&state, false, false),
             strs(&["R: restore", "Shift+↑↓: next/prev file"])
         );
     }
@@ -2423,7 +2539,7 @@ mod tests {
         let mut state = versioned("data.csv", 1, None);
         state.archive = Some(listing());
         assert!(
-            !preview_actions(&state, false)
+            !preview_actions(&state, false, false)
                 .iter()
                 .any(|a| a.starts_with("r:"))
         );
@@ -2434,7 +2550,7 @@ mod tests {
         let mut state = versioned("cat.jpg", 1, None);
         state.is_image = true;
         assert_eq!(
-            preview_actions(&state, false),
+            preview_actions(&state, false, false),
             strs(&["[/]: newer/older", "o: open", "Shift+↑↓: next/prev file"])
         );
     }
@@ -2473,7 +2589,7 @@ mod tests {
         let mut state = diffed("a.md", some_rows(), false);
         state.versions.as_mut().unwrap().trash_can = true;
         state.file_content = Ok("# Title".to_string());
-        let actions = preview_actions(&state, false);
+        let actions = preview_actions(&state, false, false);
         let prefix = version_prefix(&state);
         let (mut checked, mut most, mut fewest) = (0, 0, usize::MAX);
         for width in (60..=200).step_by(5) {
@@ -2541,11 +2657,11 @@ mod tests {
     fn test_actions_follow_a_gzipped_files_inner_name() {
         let mut state = gzipped("config.json.gz", r#"{"a":1}"#, false, false);
         assert_eq!(
-            preview_actions(&state, false),
+            preview_actions(&state, false, false),
             strs(&["r: raw", "o: open", "Shift+↑↓: next/prev file"])
         );
         state.raw_view = true;
-        assert!(preview_actions(&state, false).contains(&"r: formatted".to_string()));
+        assert!(preview_actions(&state, false, false).contains(&"r: formatted".to_string()));
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::time::Instant;
 use super::types::{
     ConfirmAction, FileInfoPopupState, FolderGroupMenuState, FolderHistoryModal,
     FolderTypeSelectionState, GroupNameInputState, OutOfSyncFilterState, PatternSelectionState,
-    RestoreInFlight, SystemLogState, VersioningFormState, VersioningMenuState, VersionsFilterState,
-    VimCommandState,
+    PreviewDetailsRefetch, RestoreInFlight, SystemLogState, VersioningFormState,
+    VersioningMenuState, VersionsFilterState, VimCommandState,
 };
 use crate::{DisplayMode, SortMode};
 
@@ -154,6 +154,9 @@ pub struct UiModel {
     /// The open preview's entry is to be read again on the next frame
     pub preview_reload_pending: bool,
 
+    /// The open preview's sync details are to be fetched again after a restore's rescan
+    pub preview_details_refetch: Option<PreviewDetailsRefetch>,
+
     /// Whether app should quit
     pub should_quit: bool,
 }
@@ -195,6 +198,7 @@ impl UiModel {
             image_font_size: None,
             restore_in_flight: None,
             preview_reload_pending: false,
+            preview_details_refetch: None,
             should_quit: false,
         }
     }

@@ -213,7 +213,7 @@ Inside the file preview popup:
 - `↑` / `↓` / `j` / `k`, `PageUp` / `PageDown`, `Ctrl-d` / `Ctrl-u`, `Ctrl-f` / `Ctrl-b`, `gg` / `G` — Scroll
 - `Shift+↑` / `Shift+↓` (or `K` / `J` in vim mode) — Preview the previous/next file in the directory
 - `]` / `[` — Select the next older (down) / newer (up) saved version of the file and show its diff to the current file (for a deleted file, to the newest version). The list reads `Current`, then the versions newest to oldest, and wraps at both ends
-- `d` — Switch the selected version between its diff and its contents. Images, binary files, archives and ANSI art have no diff
+- `d` — Switch the selected version between its diff and its contents. Images, binary files, archives and ANSI art have no diff, and neither do texts over 2 MB ("too large to diff"), which show their contents
 - `R` — Restore the selected version after `y` / `n`. Syncthing saves the current file as a new version first, so you can undo it by restoring that one. In a Receive Only folder the restored file is a local change
 - `o` — Open the previewed file, with the same rules as `o` in the file list. The preview reloads when you return from the editor
 - `r` — Switch a Markdown, JSON, CSV or TSV file (also inside a `.gz`) between formatted and raw
