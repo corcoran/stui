@@ -258,6 +258,27 @@ pub enum ConfirmAction {
         folder_id: String,
         folder_label: String,
     },
+    /// Restore a saved version of a file; `saved` and `name` are what the dialog shows
+    RestoreVersion {
+        folder_id: String,
+        path: String,
+        name: String,
+        version_time: String,
+        saved: String,
+        deleted: bool,
+        receive_only: bool,
+        trash_can_nested: bool,
+    },
+}
+
+/// A restore request sent and not yet answered
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreInFlight {
+    pub folder_id: String,
+    pub path: String,
+    pub name: String,
+    pub saved: String,
+    pub trash_can_nested: bool,
 }
 
 /// Out-of-sync filter state for breadcrumb view

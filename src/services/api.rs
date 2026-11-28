@@ -10,6 +10,7 @@ use crate::api::{
     BrowseItem, ConnectionStats, Device, FileDetails, FileVersion, FolderStatus, LocalChangedFile,
     LogLine, NeedResponse, SyncthingClient, SystemStatus, VersionsError,
 };
+use crate::logic::versions::has_version_at;
 use crate::utils;
 
 fn log_debug(msg: &str) {
@@ -176,6 +177,15 @@ pub enum ApiRequest {
 
     /// /rest/folder/versions for a folder, tagged with the generation that asked
     GetFolderVersions { folder_id: String, generation: u64 },
+
+    /// Restores a saved version after checking, in the same request, that it is still listed.
+    /// Syncthing archives the current file and then fails for a version time that matches
+    /// nothing, so the check must come right before the POST.
+    RestoreVersion {
+        folder_id: String,
+        path: String,
+        version_time: String,
+    },
 }
 
 impl ApiRequest {
@@ -214,10 +224,12 @@ impl ApiRequest {
                 folder_id: folder_id.clone(),
             },
             // Write operations don't deduplicate
-            ApiRequest::RescanFolder { .. } => RequestKey::Browse {
-                folder_id: format!("write-{:?}", std::time::Instant::now()),
-                prefix: None,
-            },
+            ApiRequest::RescanFolder { .. } | ApiRequest::RestoreVersion { .. } => {
+                RequestKey::Browse {
+                    folder_id: format!("write-{:?}", std::time::Instant::now()),
+                    prefix: None,
+                }
+            }
             ApiRequest::GetSystemStatus => RequestKey::SystemStatus,
             ApiRequest::GetVersion => RequestKey::Version,
             ApiRequest::GetConnectionStats => RequestKey::ConnectionStats,
@@ -349,6 +361,21 @@ pub enum ApiResponse {
         generation: u64,
         result: Result<HashMap<String, Vec<FileVersion>>, VersionsError>,
     },
+
+    VersionRestored {
+        folder_id: String,
+        path: String,
+        outcome: RestoreOutcome,
+    },
+}
+
+/// How a restore request ended
+#[derive(Debug, Clone, PartialEq)]
+pub enum RestoreOutcome {
+    Restored,
+    /// The version was no longer listed, so nothing was sent
+    Gone,
+    Failed(String),
 }
 
 /// Internal message for tracking completed requests
@@ -674,6 +701,47 @@ impl ApiService {
                     result,
                 }
             }
+
+            ApiRequest::RestoreVersion {
+                folder_id,
+                path,
+                version_time,
+            } => {
+                let outcome = match client.get_folder_versions(&folder_id).await {
+                    Err(VersionsError::NoVersioner) => {
+                        RestoreOutcome::Failed("folder has no versioner".to_string())
+                    }
+                    Err(VersionsError::Paused) => {
+                        RestoreOutcome::Failed("folder is paused".to_string())
+                    }
+                    Err(VersionsError::Failed(reason)) => RestoreOutcome::Failed(reason),
+                    Ok(versions) => {
+                        let listed = versions
+                            .get(&path)
+                            .is_some_and(|entries| has_version_at(entries, &version_time));
+                        if !listed {
+                            RestoreOutcome::Gone
+                        } else {
+                            match client
+                                .restore_folder_version(&folder_id, &path, &version_time)
+                                .await
+                            {
+                                Ok(()) => RestoreOutcome::Restored,
+                                Err(reason) => RestoreOutcome::Failed(reason),
+                            }
+                        }
+                    }
+                };
+                log_debug(&format!(
+                    "Restore of {} in {} at {}: {:?}",
+                    path, folder_id, version_time, outcome
+                ));
+                ApiResponse::VersionRestored {
+                    folder_id,
+                    path,
+                    outcome,
+                }
+            }
         }
     }
 }
@@ -792,5 +860,133 @@ mod tests {
         };
         assert_ne!(key(1, None), key(2, None));
         assert_eq!(key(1, None), key(1, Some("2026-01-01T10:00:00Z")));
+    }
+
+    // ========================================
+    // RESTORE VERSION
+    // ========================================
+
+    const LIST_WITH_T: &str = r#"{"docs/a.md":[{"versionTime":"2026-11-27T14:30:05+01:00","modTime":"2026-11-27T13:00:00+01:00","size":3}]}"#;
+
+    async fn run_restore(
+        responses: Vec<(&'static str, &'static str)>,
+        version_time: &str,
+    ) -> (
+        ApiResponse,
+        tokio::sync::mpsc::UnboundedReceiver<crate::test_http::RecordedRequest>,
+    ) {
+        let (url, requests) = crate::test_http::spawn_recording_stub(responses).await;
+        let client = SyncthingClient::new(url, "key".to_string());
+        let response = ApiService::execute_request(
+            &client,
+            ApiRequest::RestoreVersion {
+                folder_id: "notes".to_string(),
+                path: "docs/a.md".to_string(),
+                version_time: version_time.to_string(),
+            },
+        )
+        .await;
+        (response, requests)
+    }
+
+    fn outcome(response: ApiResponse) -> RestoreOutcome {
+        match response {
+            ApiResponse::VersionRestored {
+                folder_id,
+                path,
+                outcome,
+            } => {
+                assert_eq!(folder_id, "notes");
+                assert_eq!(path, "docs/a.md");
+                outcome
+            }
+            other => panic!("unexpected response {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_restore_request_checks_then_posts() {
+        let (response, mut requests) = run_restore(
+            vec![("200 OK", LIST_WITH_T), ("200 OK", "{}")],
+            "2026-11-27T14:30:05+01:00",
+        )
+        .await;
+        assert_eq!(outcome(response), RestoreOutcome::Restored);
+        assert!(
+            requests
+                .try_recv()
+                .unwrap()
+                .line
+                .starts_with("GET /rest/folder/versions?folder=notes")
+        );
+        assert!(
+            requests
+                .try_recv()
+                .unwrap()
+                .line
+                .starts_with("POST /rest/folder/versions?folder=notes")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restore_request_gone_sends_no_post() {
+        let (response, mut requests) =
+            run_restore(vec![("200 OK", LIST_WITH_T)], "2026-11-27T14:30:06+01:00").await;
+        assert_eq!(outcome(response), RestoreOutcome::Gone);
+        assert!(requests.try_recv().unwrap().line.starts_with("GET "));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_restore_request_matches_other_offset() {
+        let (response, mut requests) = run_restore(
+            vec![("200 OK", LIST_WITH_T), ("200 OK", "{}")],
+            "2026-11-27T13:30:05Z",
+        )
+        .await;
+        assert_eq!(outcome(response), RestoreOutcome::Restored);
+        requests.try_recv().unwrap();
+        assert!(requests.try_recv().unwrap().line.starts_with("POST "));
+    }
+
+    #[tokio::test]
+    async fn test_restore_request_paused() {
+        let (response, mut requests) = run_restore(
+            vec![("500 Internal Server Error", "folder is paused")],
+            "2026-11-27T14:30:05+01:00",
+        )
+        .await;
+        assert_eq!(
+            outcome(response),
+            RestoreOutcome::Failed("folder is paused".to_string())
+        );
+        requests.try_recv().unwrap();
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_restore_request_no_versioner() {
+        let (response, _requests) = run_restore(
+            vec![("500 Internal Server Error", "folder has no versioner")],
+            "2026-11-27T14:30:05+01:00",
+        )
+        .await;
+        assert_eq!(
+            outcome(response),
+            RestoreOutcome::Failed("folder has no versioner".to_string())
+        );
+    }
+
+    #[test]
+    fn test_restore_request_is_high_priority_and_never_deduplicated() {
+        let req = || ApiRequest::RestoreVersion {
+            folder_id: "notes".to_string(),
+            path: "a".to_string(),
+            version_time: "t".to_string(),
+        };
+        assert_eq!(req().priority(), Priority::High);
+        let first = req().key();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_ne!(first, req().key());
     }
 }

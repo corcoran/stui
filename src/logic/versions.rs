@@ -41,6 +41,17 @@ pub fn newest_first(map: HashMap<String, Vec<FileVersion>>) -> VersionMap {
         .collect()
 }
 
+/// Whether `entries` holds a version made at the instant `version_time`. A time that doesn't
+/// parse, on either side, matches nothing.
+pub fn has_version_at(entries: &[FileVersion], version_time: &str) -> bool {
+    let Ok(wanted) = chrono::DateTime::parse_from_rfc3339(version_time) else {
+        return false;
+    };
+    entries
+        .iter()
+        .any(|v| chrono::DateTime::parse_from_rfc3339(&v.version_time).is_ok_and(|t| t == wanted))
+}
+
 pub fn count(map: &VersionMap, path: &str) -> usize {
     map.get(path).map_or(0, Vec::len)
 }
@@ -259,6 +270,34 @@ pub fn cannot_diff_message() -> &'static str {
 
 pub fn no_diff_target_message() -> &'static str {
     "The newest version has nothing to compare with"
+}
+
+pub fn select_version_to_restore_message() -> &'static str {
+    "Select a version with ] to restore it"
+}
+
+pub fn restore_running_message() -> &'static str {
+    "A restore is already running"
+}
+
+pub fn restored_message(name: &str, saved: &str) -> String {
+    format!("Restored {name} from {saved}")
+}
+
+pub fn version_gone_message() -> &'static str {
+    "That version is gone. The list has been refreshed."
+}
+
+/// `trash_can_nested`: a Trash can file in a subfolder that still has a current copy
+pub fn restore_failed_message(name: &str, reason: &str, trash_can_nested: bool) -> String {
+    let mut message = format!("Failed to restore {name}: {reason}");
+    if trash_can_nested {
+        message.push_str(
+            " Trash can can't restore over an existing file in a subfolder. \
+             Move or delete the current file, then restore.",
+        );
+    }
+    message
 }
 
 pub fn unmapped_versions_message(container: &str) -> String {
@@ -636,5 +675,23 @@ mod tests {
             version_title(0, 1, &version(), true, now()),
             "Version 1 of 1 · saved Nov 26 09:12 · "
         );
+    }
+
+    #[test]
+    fn test_has_version_at_compares_instants() {
+        let entries = vec![FileVersion {
+            version_time: "2026-11-27T14:30:05+01:00".to_string(),
+            mod_time: String::new(),
+            size: 1,
+        }];
+        assert!(has_version_at(&entries, "2026-11-27T13:30:05Z"));
+        assert!(!has_version_at(&entries, "2026-11-27T13:30:06Z"));
+        assert!(!has_version_at(&entries, "bad"));
+        let bad = vec![FileVersion {
+            version_time: "bad".to_string(),
+            mod_time: String::new(),
+            size: 1,
+        }];
+        assert!(!has_version_at(&bad, "bad"));
     }
 }

@@ -325,30 +325,6 @@ pub fn render(f: &mut Frame, app: &mut App) {
     // Everything drawn from here on is an overlay; recede what is behind it
     maybe_dim_background(f.buffer_mut(), size, &app.model);
 
-    // Render confirmation dialogs if active
-    if let Some(action) = &app.model.ui.confirm_action {
-        match action {
-            crate::model::ConfirmAction::Revert { changed_files, .. } => {
-                dialogs::render_revert_confirmation(f, changed_files);
-            }
-            crate::model::ConfirmAction::Delete { name, is_dir, .. } => {
-                dialogs::render_delete_confirmation(f, name, *is_dir);
-            }
-            crate::model::ConfirmAction::IgnoreDelete { name, is_dir, .. } => {
-                // Not implemented - would render ignore+delete confirmation
-                dialogs::render_delete_confirmation(f, name, *is_dir);
-            }
-            crate::model::ConfirmAction::PauseResume {
-                label, is_paused, ..
-            } => {
-                dialogs::render_pause_resume_confirmation(f, label, *is_paused);
-            }
-            crate::model::ConfirmAction::Rescan { folder_label, .. } => {
-                dialogs::render_rescan_confirmation(f, folder_label);
-            }
-        }
-    }
-
     // Render setup help dialog if active
     if app.model.ui.show_setup_help {
         // Get error message from connection state
@@ -417,6 +393,39 @@ pub fn render(f: &mut Frame, app: &mut App) {
             &mut app.image_state_map,
             app.model.ui.vim_mode,
         );
+    }
+
+    // Render confirmation dialogs if active; after the file info popup, which they can be opened from
+    if let Some(action) = &app.model.ui.confirm_action {
+        match action {
+            crate::model::ConfirmAction::Revert { changed_files, .. } => {
+                dialogs::render_revert_confirmation(f, changed_files);
+            }
+            crate::model::ConfirmAction::Delete { name, is_dir, .. } => {
+                dialogs::render_delete_confirmation(f, name, *is_dir);
+            }
+            crate::model::ConfirmAction::IgnoreDelete { name, is_dir, .. } => {
+                // Not implemented - would render ignore+delete confirmation
+                dialogs::render_delete_confirmation(f, name, *is_dir);
+            }
+            crate::model::ConfirmAction::PauseResume {
+                label, is_paused, ..
+            } => {
+                dialogs::render_pause_resume_confirmation(f, label, *is_paused);
+            }
+            crate::model::ConfirmAction::Rescan { folder_label, .. } => {
+                dialogs::render_rescan_confirmation(f, folder_label);
+            }
+            crate::model::ConfirmAction::RestoreVersion {
+                name,
+                saved,
+                deleted,
+                receive_only,
+                ..
+            } => {
+                dialogs::render_restore_confirmation(f, name, saved, *deleted, *receive_only);
+            }
+        }
     }
 
     // Render folder history modal (if active)

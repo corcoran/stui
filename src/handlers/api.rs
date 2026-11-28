@@ -1091,6 +1091,38 @@ pub fn handle_api_response(app: &mut App, response: ApiResponse) {
             }
         }
 
+        ApiResponse::VersionRestored {
+            folder_id,
+            path,
+            outcome,
+        } => {
+            use crate::logic::versions;
+            use crate::services::api::RestoreOutcome;
+
+            crate::log_debug(&format!(
+                "Version restore of {} in {}: {:?}",
+                path, folder_id, outcome
+            ));
+            if let Some(flight) = app.finish_restore(&folder_id, &path, &outcome) {
+                match outcome {
+                    RestoreOutcome::Restored => app
+                        .model
+                        .ui
+                        .show_success(versions::restored_message(&flight.name, &flight.saved)),
+                    RestoreOutcome::Gone => {
+                        app.model.ui.show_warning(versions::version_gone_message())
+                    }
+                    RestoreOutcome::Failed(reason) => {
+                        app.model.ui.show_error(versions::restore_failed_message(
+                            &flight.name,
+                            &reason,
+                            flight.trash_can_nested,
+                        ))
+                    }
+                }
+            }
+        }
+
         ApiResponse::FolderVersions {
             folder_id,
             generation,

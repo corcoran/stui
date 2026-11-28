@@ -1046,6 +1046,55 @@ pub fn render_setup_help(f: &mut Frame, error_message: &str, config_path: &str) 
     f.render_widget(paragraph, prompt_area);
 }
 
+/// Render the confirmation for restoring a saved version
+pub fn render_restore_confirmation(
+    f: &mut Frame,
+    name: &str,
+    saved: &str,
+    deleted: bool,
+    receive_only: bool,
+) {
+    use ratatui::widgets::Clear;
+
+    let mut text = vec![Line::from(if deleted {
+        format!("Restore the deleted {name} from the version saved {saved}?")
+    } else {
+        format!("Restore {name} to the version saved {saved}?")
+    })];
+    text.push(Line::from(""));
+    if !deleted {
+        text.push(Line::from(
+            "The current file is saved as a new version first, so you can undo this.",
+        ));
+    }
+    if receive_only {
+        text.push(Line::from(
+            "In a Receive Only folder this is a local change that other devices won't receive.",
+        ));
+    }
+    text.push(Line::from(""));
+    text.push(Line::from("y: restore \u{b7} n/Esc: cancel"));
+
+    let area = f.area();
+    let width = 88.min(area.width);
+    let inner = width.saturating_sub(2).max(1) as usize;
+    let rows: usize = text.iter().map(|l| l.width().div_ceil(inner).max(1)).sum();
+    let dialog_area = centered_rect(area, width, (rows as u16 + 2).min(area.height));
+
+    let paragraph = Paragraph::new(text)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title("Restore version"),
+        )
+        .style(Style::default().fg(Color::White).bg(Color::Black))
+        .wrap(ratatui::widgets::Wrap { trim: false });
+
+    f.render_widget(Clear, dialog_area);
+    f.render_widget(paragraph, dialog_area);
+}
+
 /// Render the rescan confirmation dialog
 pub fn render_rescan_confirmation(f: &mut Frame, folder_label: &str) {
     use ratatui::widgets::Clear;
@@ -2168,5 +2217,55 @@ mod tests {
             .collect();
         assert!(text.contains("Version 1 of 2 · saved"), "{text}");
         assert!(text.contains("Metadata Only"));
+    }
+
+    // ========================================
+    // RESTORE CONFIRMATION
+    // ========================================
+
+    fn restore_text(deleted: bool, receive_only: bool) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal
+            .draw(|f| {
+                render_restore_confirmation(f, "notes.md", "Nov 27 14:30", deleted, receive_only)
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn test_restore_confirmation_text() {
+        let plain = restore_text(false, false);
+        assert!(plain.contains("Restore version"));
+        assert!(plain.contains("Restore notes.md to the version saved Nov 27 14:30?"));
+        assert!(
+            plain.contains(
+                "The current file is saved as a new version first, so you can undo this."
+            )
+        );
+        assert!(!plain.contains("Receive Only"));
+        assert!(plain.contains("y: restore \u{b7} n/Esc: cancel"));
+
+        let deleted = restore_text(true, false);
+        assert!(
+            deleted.contains("Restore the deleted notes.md from the version saved Nov 27 14:30?")
+        );
+        assert!(!deleted.contains("saved as a new version first"));
+
+        let receive_only = restore_text(false, true);
+        assert!(receive_only.contains(
+            "In a Receive Only folder this is a local change that other devices won't receive."
+        ));
+        assert!(receive_only.contains("y: restore"));
     }
 }

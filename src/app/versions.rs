@@ -12,8 +12,8 @@ use crate::logic::versions::{
     FilteredLevel, filter_level, listable, newest_first, sort_rows, version_paths,
 };
 use crate::model::syncthing::ConnectionState;
-use crate::model::types::{PreviewVersions, VersionsFilterState};
-use crate::services::api::ApiRequest;
+use crate::model::types::{ConfirmAction, PreviewVersions, RestoreInFlight, VersionsFilterState};
+use crate::services::api::{ApiRequest, RestoreOutcome};
 
 /// Wait after a change before refetching, so a burst of finished items costs one request
 pub const VERSIONS_REFETCH_DELAY: Duration = Duration::from_secs(2);
@@ -327,6 +327,8 @@ impl App {
 
     /// Rebuild the open preview's version list from newly stored versions. A preview on
     /// Current (or without a list) keeps showing Current; one showing a version is left alone.
+    /// A list that has Current keeps it, even while the focused level marks the file deleted
+    /// (a restored file stays so until the level is relisted).
     fn refresh_preview_versions(&mut self, folder_id: &str) {
         let Some(popup) = self.model.ui.file_info_popup.as_ref() else {
             return;
@@ -342,7 +344,12 @@ impl App {
         let Some(folder) = self.model.syncthing.get_folder(folder_id) else {
             return;
         };
-        let rebuilt = self.preview_versions(folder, &popup.file_path);
+        let had_current = popup.versions.as_ref().is_some_and(|v| v.has_current);
+        let mut rebuilt = self.preview_versions(folder, &popup.file_path);
+        if had_current && let Some(versions) = rebuilt.as_mut() {
+            versions.has_current = true;
+            versions.selected = None;
+        }
         if let Some(popup) = self.model.ui.file_info_popup.as_mut() {
             popup.versions = rebuilt;
         }
@@ -483,6 +490,98 @@ impl App {
             .find(|rel| std::path::Path::new(&format!("{root}/{rel}")).exists())
             .or_else(|| candidates.first())?;
         Some(format!("{root}/{found}"))
+    }
+
+    /// Send the restore a confirmation asked for. Does nothing while another restore runs.
+    pub fn start_restore(&mut self, action: &ConfirmAction) {
+        let ConfirmAction::RestoreVersion {
+            folder_id,
+            path,
+            name,
+            version_time,
+            saved,
+            trash_can_nested,
+            ..
+        } = action
+        else {
+            return;
+        };
+        if self.model.ui.restore_in_flight.is_some() {
+            return;
+        }
+        self.model.ui.restore_in_flight = Some(RestoreInFlight {
+            folder_id: folder_id.clone(),
+            path: path.clone(),
+            name: name.clone(),
+            saved: saved.clone(),
+            trash_can_nested: *trash_can_nested,
+        });
+        let _ = self.api_tx.send(ApiRequest::RestoreVersion {
+            folder_id: folder_id.clone(),
+            path: path.clone(),
+            version_time: version_time.clone(),
+        });
+    }
+
+    /// End the restore of `path` in `folder_id` and return it; `None` when it isn't the one
+    /// in flight. Restored rescans the path, refetches the folder's versions and moves an open
+    /// preview of the file to Current. Gone refetches the versions and moves an open preview
+    /// with a current file to Current. Failed does nothing more.
+    pub fn finish_restore(
+        &mut self,
+        folder_id: &str,
+        path: &str,
+        outcome: &RestoreOutcome,
+    ) -> Option<RestoreInFlight> {
+        let flight = self
+            .model
+            .ui
+            .restore_in_flight
+            .take_if(|f| f.folder_id == folder_id && f.path == path)?;
+        if matches!(outcome, RestoreOutcome::Failed(_)) {
+            return Some(flight);
+        }
+        let restored = matches!(outcome, RestoreOutcome::Restored);
+        if restored {
+            self.rescan_paths(folder_id, vec![path.to_string()]);
+        }
+        self.request_folder_versions(folder_id);
+        let Some(versions) = self
+            .model
+            .ui
+            .file_info_popup
+            .as_mut()
+            .filter(|p| p.folder_id == folder_id && p.file_path == path)
+            .and_then(|p| p.versions.as_mut())
+        else {
+            return Some(flight);
+        };
+        if !restored && !versions.has_current {
+            return Some(flight);
+        }
+        versions.has_current = true;
+        versions.selected = None;
+        self.model.ui.preview_reload_pending = true;
+        if restored {
+            let nav = &mut self.model.navigation;
+            if let Some(level) = nav
+                .focus_level
+                .checked_sub(1)
+                .and_then(|i| nav.breadcrumb_trail.get_mut(i))
+                .filter(|level| level.folder_id == folder_id)
+                && let Some(name) = path.strip_prefix(level.prefix.as_deref().unwrap_or(""))
+            {
+                level.deleted_rows.remove(name);
+            }
+        }
+        Some(flight)
+    }
+
+    /// Read the preview's entry again when a restore reply asked for it
+    pub async fn load_pending_preview_entry(&mut self) {
+        if std::mem::take(&mut self.model.ui.preview_reload_pending) {
+            self.load_preview_entry().await;
+        }
     }
 
     /// While connected, send each fetch whose `refetch_at` has passed. The first poll after
@@ -1870,10 +1969,6 @@ mod tests {
             .collect()
     }
 
-    fn saved(time: &str) -> String {
-        crate::logic::versions::list_time(time, chrono::Local::now())
-    }
-
     #[tokio::test]
     async fn test_version_diff_against_current() {
         let (mut app, _rx, dir) = versioned_folder("diff", &[(NEWER_FILE, b"newest\n")]);
@@ -2565,6 +2660,506 @@ mod tests {
             HashMap::from([("notes.md".to_string(), vec![version(NEWER)])]),
         );
         assert!(popup(&app).versions.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ========================================
+    // RESTORE
+    // ========================================
+
+    use crate::model::ConfirmAction;
+
+    fn restore_requests(rx: &mut UnboundedReceiver<ApiRequest>) -> Vec<ApiRequest> {
+        let mut out = Vec::new();
+        while let Ok(req) = rx.try_recv() {
+            if matches!(req, ApiRequest::RestoreVersion { .. }) {
+                out.push(req);
+            }
+        }
+        out
+    }
+
+    fn saved(time: &str) -> String {
+        crate::logic::versions::list_time(time, chrono::Local::now())
+    }
+
+    #[tokio::test]
+    async fn test_r_on_version_asks_to_confirm() {
+        let (mut app, _rx, dir) = versioned_folder("rask", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        press(&mut app, KeyCode::Char('R')).await;
+        assert_eq!(
+            app.model.ui.confirm_action,
+            Some(ConfirmAction::RestoreVersion {
+                folder_id: "docs".to_string(),
+                path: "notes.md".to_string(),
+                name: "notes.md".to_string(),
+                version_time: NEWER.to_string(),
+                saved: saved(NEWER),
+                deleted: false,
+                receive_only: false,
+                trash_can_nested: false,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_r_on_current_warns() {
+        let (mut app, _rx, dir) = versioned_folder("rcur", &[]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char('R')).await;
+        assert!(app.model.ui.confirm_action.is_none());
+        assert_eq!(
+            toast(&app),
+            Some((
+                "Select a version with ] to restore it".to_string(),
+                ToastKind::Warning
+            ))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_r_while_restore_runs_toasts() {
+        let (mut app, mut rx, dir) = versioned_folder("rrun", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        press(&mut app, KeyCode::Char('R')).await;
+        press(&mut app, KeyCode::Char('y')).await;
+        assert!(app.model.ui.restore_in_flight.is_some());
+        press(&mut app, KeyCode::Char('R')).await;
+        assert!(app.model.ui.confirm_action.is_none());
+        assert_eq!(
+            toast(&app),
+            Some(("A restore is already running".to_string(), ToastKind::Info))
+        );
+        assert_eq!(restore_requests(&mut rx).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_y_sends_one_restore() {
+        let (mut app, mut rx, dir) = versioned_folder("ry", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        press(&mut app, KeyCode::Char('R')).await;
+        press(&mut app, KeyCode::Char('y')).await;
+        assert!(app.model.ui.confirm_action.is_none());
+        let flight = app.model.ui.restore_in_flight.clone().expect("in flight");
+        assert_eq!(flight.folder_id, "docs");
+        assert_eq!(flight.path, "notes.md");
+        assert_eq!(flight.name, "notes.md");
+        assert_eq!(flight.saved, saved(NEWER));
+        // A second confirmation answered while one runs sends nothing
+        app.model.ui.confirm_action = Some(ConfirmAction::RestoreVersion {
+            folder_id: "docs".to_string(),
+            path: "other.md".to_string(),
+            name: "other.md".to_string(),
+            version_time: NEWER.to_string(),
+            saved: saved(NEWER),
+            deleted: false,
+            receive_only: false,
+            trash_can_nested: false,
+        });
+        press(&mut app, KeyCode::Char('y')).await;
+        let sent = restore_requests(&mut rx);
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(
+            &sent[0],
+            ApiRequest::RestoreVersion { folder_id, path, version_time }
+                if folder_id == "docs" && path == "notes.md" && version_time == NEWER
+        ));
+        assert_eq!(app.model.ui.restore_in_flight.unwrap().path, "notes.md");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_n_and_esc_cancel_without_request() {
+        let (mut app, mut rx, dir) = versioned_folder("rn", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        for key in [KeyCode::Char('n'), KeyCode::Char('N'), KeyCode::Esc] {
+            press(&mut app, KeyCode::Char('R')).await;
+            assert!(app.model.ui.confirm_action.is_some());
+            press(&mut app, key).await;
+            assert!(app.model.ui.confirm_action.is_none());
+            assert!(app.model.ui.restore_in_flight.is_none());
+            assert!(app.model.ui.file_info_popup.is_some());
+        }
+        assert!(restore_requests(&mut rx).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_deleted_and_receive_only_flags() {
+        let (mut app, _rx, dir) =
+            versioned_folder("rflags", &[("gone~20261127-143005.md", b"x\n")]);
+        app.model.set_folders(vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "docs", "label": "Docs", "path": dir.display().to_string(),
+                "paused": false, "type": "receiveonly", "versioning": {"type": "simple"}
+            }))
+            .unwrap(),
+        ]);
+        app.model.navigation.breadcrumb_trail[0]
+            .deleted_rows
+            .insert("gone.md".to_string());
+        preview(&mut app, "gone.md").await;
+        let versions = popup(&app).versions.as_ref().expect("versions");
+        assert!(!versions.has_current);
+        press(&mut app, KeyCode::Char('R')).await;
+        match &app.model.ui.confirm_action {
+            Some(ConfirmAction::RestoreVersion {
+                deleted,
+                receive_only,
+                trash_can_nested,
+                ..
+            }) => {
+                assert!(*deleted);
+                assert!(*receive_only);
+                assert!(!*trash_can_nested);
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_trash_can_nested_only_with_a_current_file_in_a_subfolder() {
+        let (mut app, _rx, dir) = versioned_folder("rtrash", &[]);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/inner.md"), "inner\n").unwrap();
+        for (path, current, nested) in [
+            ("sub/inner.md", true, true),
+            ("sub/inner.md", false, false),
+            ("notes.md", true, false),
+        ] {
+            app.model.ui.confirm_action = None;
+            app.model.ui.file_info_popup = None;
+            preview(&mut app, "notes.md").await;
+            let state = app.model.ui.file_info_popup.as_mut().unwrap();
+            state.file_path = path.to_string();
+            let versions = state.versions.as_mut().unwrap();
+            versions.trash_can = true;
+            versions.has_current = current;
+            versions.selected = Some(0);
+            press(&mut app, KeyCode::Char('R')).await;
+            match &app.model.ui.confirm_action {
+                Some(ConfirmAction::RestoreVersion {
+                    trash_can_nested, ..
+                }) => assert_eq!(*trash_can_nested, nested, "{path} current={current}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_confirmation_drawn_over_preview() {
+        let (mut app, _rx, dir) = versioned_folder("rdraw", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        press(&mut app, KeyCode::Char('R')).await;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Restore version"), "{text}");
+        assert!(text.contains("y: restore"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ========================================
+    // AFTER A RESTORE
+    // ========================================
+
+    use crate::model::types::RestoreInFlight;
+    use crate::services::api::RestoreOutcome;
+
+    /// Preview `name` in `versioned_folder`, step to its newest version and confirm its
+    /// restore, with every request sent so far consumed
+    async fn restoring(app: &mut App, rx: &mut UnboundedReceiver<ApiRequest>, name: &str) {
+        preview(app, name).await;
+        if entry(app).is_none() {
+            press(app, KeyCode::Char(']')).await;
+        }
+        press(app, KeyCode::Char('R')).await;
+        press(app, KeyCode::Char('y')).await;
+        assert!(app.model.ui.restore_in_flight.is_some());
+        while rx.try_recv().is_ok() {}
+    }
+
+    fn restored(app: &mut App, path: &str, outcome: RestoreOutcome) {
+        handle_api_response(
+            app,
+            ApiResponse::VersionRestored {
+                folder_id: "docs".to_string(),
+                path: path.to_string(),
+                outcome,
+            },
+        );
+    }
+
+    /// Paths of each rescan sent, and the number of versions fetches for `docs`
+    fn follow_ups(rx: &mut UnboundedReceiver<ApiRequest>) -> (Vec<Vec<String>>, usize) {
+        let (mut rescans, mut fetches) = (Vec::new(), 0);
+        while let Ok(req) = rx.try_recv() {
+            match req {
+                ApiRequest::RescanFolder { folder_id, paths } if folder_id == "docs" => {
+                    rescans.push(paths)
+                }
+                ApiRequest::GetFolderVersions { folder_id, .. } if folder_id == "docs" => {
+                    fetches += 1
+                }
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+        (rescans, fetches)
+    }
+
+    #[tokio::test]
+    async fn test_restored_rescans_refetches_and_shows_current() {
+        let (mut app, mut rx, dir) = versioned_folder("rdone", &[(NEWER_FILE, b"newest\n")]);
+        restoring(&mut app, &mut rx, "notes.md").await;
+        assert_eq!(content(&app), Ok("newest\n"));
+        std::fs::write(dir.join("notes.md"), "restored\n").unwrap();
+
+        restored(&mut app, "notes.md", RestoreOutcome::Restored);
+        assert_eq!(follow_ups(&mut rx), (vec![vec!["notes.md".to_string()]], 1));
+        assert!(app.model.ui.restore_in_flight.is_none());
+        assert_eq!(entry(&app), None);
+        assert_eq!(
+            toast(&app),
+            Some((
+                format!("Restored notes.md from {}", saved(NEWER)),
+                ToastKind::Success
+            ))
+        );
+
+        assert_eq!(content(&app), Ok("newest\n"));
+        app.load_pending_preview_entry().await;
+        assert!(!app.model.ui.preview_reload_pending);
+        assert_eq!(content(&app), Ok("restored\n"));
+        assert!(popup(&app).diff.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_restored_deleted_file_becomes_current() {
+        let (mut app, mut rx, dir) = with_deleted_rows("rdel");
+        restoring(&mut app, &mut rx, "gone.md").await;
+        assert!(!popup(&app).versions.as_ref().unwrap().has_current);
+        std::fs::write(dir.join("gone.md"), "restored\n").unwrap();
+
+        restored(&mut app, "gone.md", RestoreOutcome::Restored);
+        assert!(
+            !app.model.navigation.breadcrumb_trail[0]
+                .deleted_rows
+                .contains("gone.md")
+        );
+        let versions = popup(&app).versions.as_ref().expect("versions");
+        assert!(versions.has_current);
+        assert_eq!(versions.selected, None);
+        app.load_pending_preview_entry().await;
+        assert_eq!(content(&app), Ok("restored\n"));
+        assert!(popup(&app).exists_on_disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reply to `docs`'s versions fetch in flight, through the handler
+    fn docs_versions_reply(app: &mut App, versions: HashMap<String, Vec<FileVersion>>) {
+        let generation = app.model.syncthing.versions["docs"].generation;
+        handle_api_response(
+            app,
+            ApiResponse::FolderVersions {
+                folder_id: "docs".to_string(),
+                generation,
+                result: Ok(versions),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restored_file_stays_current_until_relisted() {
+        let (mut app, mut rx, dir) = with_deleted_rows("rrelist");
+        restoring(&mut app, &mut rx, "gone.md").await;
+        std::fs::write(dir.join("gone.md"), "restored\n").unwrap();
+        restored(&mut app, "gone.md", RestoreOutcome::Restored);
+        app.load_pending_preview_entry().await;
+
+        // The level isn't relisted, so each refiltering marks gone.md deleted again
+        let held = HashMap::from([("gone.md".to_string(), vec![version(NEWER)])]);
+        for reply in 1..=2 {
+            docs_versions_reply(&mut app, held.clone());
+            assert!(
+                app.model.navigation.breadcrumb_trail[0]
+                    .deleted_rows
+                    .contains("gone.md")
+            );
+            let versions = popup(&app).versions.as_ref().expect("versions");
+            assert!(versions.has_current, "reply {reply}");
+            assert_eq!(versions.selected, None, "reply {reply}");
+        }
+        assert_eq!(content(&app), Ok("restored\n"));
+
+        press(&mut app, KeyCode::Char(']')).await;
+        press(&mut app, KeyCode::Char('R')).await;
+        assert!(matches!(
+            app.model.ui.confirm_action,
+            Some(ConfirmAction::RestoreVersion { deleted: false, .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_gone_warns_and_moves_to_current() {
+        let (mut app, mut rx, dir) = versioned_folder("rgone", &[(NEWER_FILE, b"newest\n")]);
+        restoring(&mut app, &mut rx, "notes.md").await;
+
+        restored(&mut app, "notes.md", RestoreOutcome::Gone);
+        assert_eq!(follow_ups(&mut rx), (vec![], 1));
+        assert!(app.model.ui.restore_in_flight.is_none());
+        assert_eq!(entry(&app), None);
+        assert_eq!(
+            toast(&app),
+            Some((
+                "That version is gone. The list has been refreshed.".to_string(),
+                ToastKind::Warning
+            ))
+        );
+        app.load_pending_preview_entry().await;
+        assert_eq!(content(&app), Ok("current\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_gone_on_deleted_file_keeps_its_version() {
+        let (mut app, mut rx, dir) = with_deleted_rows("rgonedel");
+        restoring(&mut app, &mut rx, "gone.md").await;
+
+        restored(&mut app, "gone.md", RestoreOutcome::Gone);
+        // The filter's fetch is still in flight, so the refetch queues behind it
+        assert_eq!(follow_ups(&mut rx), (vec![], 0));
+        assert!(app.model.syncthing.versions["docs"].queued);
+        assert_eq!(entry(&app), Some(0));
+        assert!(!app.model.ui.preview_reload_pending);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_failed_toast_and_trash_can_hint() {
+        let (mut app, mut rx, dir) = versioned_folder("rfail", &[(NEWER_FILE, b"newest\n")]);
+        restoring(&mut app, &mut rx, "notes.md").await;
+
+        restored(
+            &mut app,
+            "notes.md",
+            RestoreOutcome::Failed("folder is paused".to_string()),
+        );
+        assert_eq!(follow_ups(&mut rx), (vec![], 0));
+        assert!(app.model.ui.restore_in_flight.is_none());
+        assert_eq!(entry(&app), Some(0));
+        assert!(!app.model.ui.preview_reload_pending);
+        assert_eq!(
+            toast(&app),
+            Some((
+                "Failed to restore notes.md: folder is paused".to_string(),
+                ToastKind::Error
+            ))
+        );
+
+        app.model.ui.restore_in_flight = Some(RestoreInFlight {
+            folder_id: "docs".to_string(),
+            path: "sub/inner.md".to_string(),
+            name: "inner.md".to_string(),
+            saved: "Nov 26 09:12".to_string(),
+            trash_can_nested: true,
+        });
+        restored(
+            &mut app,
+            "sub/inner.md",
+            RestoreOutcome::Failed("no such file".to_string()),
+        );
+        assert_eq!(
+            toast(&app),
+            Some((
+                "Failed to restore inner.md: no such file Trash can can't restore over an \
+                 existing file in a subfolder. Move or delete the current file, then restore."
+                    .to_string(),
+                ToastKind::Error
+            ))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_reply_without_matching_restore_is_ignored() {
+        let (mut app, mut rx, dir) = versioned_folder("rnomatch", &[(NEWER_FILE, b"newest\n")]);
+        restoring(&mut app, &mut rx, "notes.md").await;
+
+        restored(&mut app, "other.md", RestoreOutcome::Restored);
+        assert_eq!(follow_ups(&mut rx), (vec![], 0));
+        assert_eq!(
+            app.model.ui.restore_in_flight.as_ref().unwrap().path,
+            "notes.md"
+        );
+        assert_eq!(entry(&app), Some(0));
+        assert!(app.model.ui.toast.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_reply_after_preview_closed() {
+        let (mut app, mut rx, dir) = versioned_folder("rclosed", &[(NEWER_FILE, b"newest\n")]);
+        restoring(&mut app, &mut rx, "notes.md").await;
+        app.model.ui.file_info_popup = None;
+
+        restored(&mut app, "notes.md", RestoreOutcome::Restored);
+        assert_eq!(follow_ups(&mut rx), (vec![vec!["notes.md".to_string()]], 1));
+        assert_eq!(
+            toast(&app),
+            Some((
+                format!("Restored notes.md from {}", saved(NEWER)),
+                ToastKind::Success
+            ))
+        );
+        assert!(!app.model.ui.preview_reload_pending);
+        app.load_pending_preview_entry().await;
+        assert!(app.model.ui.file_info_popup.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_reply_after_moving_to_another_file() {
+        let (mut app, mut rx, dir) = versioned_folder(
+            "rmoved",
+            &[
+                (NEWER_FILE, b"newest\n"),
+                ("other~20261127-143005.md", b"other old\n"),
+            ],
+        );
+        restoring(&mut app, &mut rx, "notes.md").await;
+        preview(&mut app, "other.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(content(&app), Ok("other old\n"));
+        app.model.ui.file_info_popup.as_mut().unwrap().scroll_offset = 1;
+
+        restored(&mut app, "notes.md", RestoreOutcome::Restored);
+        assert!(!app.model.ui.preview_reload_pending);
+        assert_eq!(toast(&app).map(|(_, kind)| kind), Some(ToastKind::Success));
+        app.load_pending_preview_entry().await;
+        assert_eq!(popup(&app).file_path, "other.md");
+        assert_eq!(entry(&app), Some(0));
+        assert_eq!(content(&app), Ok("other old\n"));
+        assert_eq!(popup(&app).scroll_offset, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

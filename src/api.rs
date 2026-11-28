@@ -466,6 +466,42 @@ impl SyncthingClient {
         Ok(versions.unwrap_or_default())
     }
 
+    /// Restores the saved version of `path` made at `version_time`. Syncthing answers 200 with
+    /// `{path: error}` for a file that failed and 500 with plain text for a folder-level error.
+    pub async fn restore_folder_version(
+        &self,
+        folder_id: &str,
+        path: &str,
+        version_time: &str,
+    ) -> Result<(), String> {
+        let url = format!(
+            "{}/rest/folder/versions?folder={}",
+            self.base_url,
+            urlencoding::encode(folder_id)
+        );
+        let body = serde_json::json!({ path: version_time });
+        let response = self
+            .client
+            .post(&url)
+            .header("X-API-Key", &self.api_key)
+            .json(&body)
+            .timeout(FOLDER_VERSIONS_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let status = response.status();
+        let text = response.text().await.map_err(|e| format!("{e:#}"))?;
+        if !status.is_success() {
+            return Err(text.trim().to_string());
+        }
+        let failures: Option<HashMap<String, String>> =
+            serde_json::from_str(&text).map_err(|e| format!("{e:#}"))?;
+        match failures.and_then(|f| f.get(path).cloned()) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     pub async fn browse_folder(
         &self,
         folder_id: &str,
@@ -1826,5 +1862,68 @@ mod tests {
     async fn test_get_folder_versions_bad_json() {
         let (map, _) = folder_versions("200 OK", "[1,2]").await;
         assert!(matches!(map, Err(VersionsError::Failed(_))));
+    }
+
+    // ========================================
+    // RESTORE FOLDER VERSION
+    // ========================================
+
+    async fn restore(
+        status: &'static str,
+        body: &'static str,
+        path: &str,
+        time: &str,
+    ) -> (Result<(), String>, crate::test_http::RecordedRequest) {
+        let (url, mut requests) =
+            crate::test_http::spawn_recording_stub(vec![(status, body)]).await;
+        let client = SyncthingClient::new(url, "key".to_string());
+        let result = client.restore_folder_version("my notes", path, time).await;
+        (result, requests.recv().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_restore_posts_path_and_time() {
+        let path = "docs/My Notes #1?\u{e9}.md";
+        let time = "2026-11-27T14:30:05+01:00";
+        let (result, request) = restore("200 OK", "{}", path, time).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            request.line,
+            "POST /rest/folder/versions?folder=my%20notes HTTP/1.1"
+        );
+        let body: std::collections::HashMap<String, String> =
+            serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body.len(), 1);
+        assert_eq!(body[path], time);
+    }
+
+    #[tokio::test]
+    async fn test_restore_per_file_error() {
+        let (result, _) = restore(
+            "200 OK",
+            r#"{"a.md": "version not found"}"#,
+            "a.md",
+            "2026-11-27T14:30:05+01:00",
+        )
+        .await;
+        assert_eq!(result, Err("version not found".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_restore_plain_text_error() {
+        let (result, _) = restore(
+            "500 Internal Server Error",
+            "folder is paused\n",
+            "a.md",
+            "2026-11-27T14:30:05+01:00",
+        )
+        .await;
+        assert_eq!(result, Err("folder is paused".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_restore_null_body_is_ok() {
+        let (result, _) = restore("200 OK", "null", "a.md", "2026-11-27T14:30:05+01:00").await;
+        assert_eq!(result, Ok(()));
     }
 }

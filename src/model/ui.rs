@@ -8,7 +8,8 @@ use std::time::Instant;
 use super::types::{
     ConfirmAction, FileInfoPopupState, FolderGroupMenuState, FolderHistoryModal,
     FolderTypeSelectionState, GroupNameInputState, OutOfSyncFilterState, PatternSelectionState,
-    SystemLogState, VersioningFormState, VersioningMenuState, VersionsFilterState, VimCommandState,
+    RestoreInFlight, SystemLogState, VersioningFormState, VersioningMenuState, VersionsFilterState,
+    VimCommandState,
 };
 use crate::{DisplayMode, SortMode};
 
@@ -147,6 +148,12 @@ pub struct UiModel {
     /// Font size for image preview (width, height)
     pub image_font_size: Option<(u16, u16)>,
 
+    /// The version restore waiting for Syncthing's reply; at most one runs at a time
+    pub restore_in_flight: Option<RestoreInFlight>,
+
+    /// The open preview's entry is to be read again on the next frame
+    pub preview_reload_pending: bool,
+
     /// Whether app should quit
     pub should_quit: bool,
 }
@@ -186,6 +193,8 @@ impl UiModel {
             device_details_modal: None,
             sixel_cleanup_frames: 0,
             image_font_size: None,
+            restore_in_flight: None,
+            preview_reload_pending: false,
             should_quit: false,
         }
     }

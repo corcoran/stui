@@ -468,6 +468,9 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                             }
                         }
                     }
+                    action @ ConfirmAction::RestoreVersion { .. } => {
+                        app.start_restore(&action);
+                    }
                     ConfirmAction::Rescan { .. } => {
                         // Handled above (needs y/f/n instead of just y/n)
                         unreachable!("Rescan should be handled earlier")
@@ -1164,6 +1167,48 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 // Go to bottom (set to a very large number, will be clamped by rendering)
                 popup_state.scroll_offset = u16::MAX;
                 app.model.ui.vim_command_state = model::VimCommandState::None;
+                return Ok(());
+            }
+            KeyCode::Char('R') => {
+                app.model.ui.vim_command_state = model::VimCommandState::None;
+                let target = popup_state.versions.as_ref().map(|v| {
+                    (
+                        popup_state.folder_id.clone(),
+                        popup_state.file_path.clone(),
+                        v.selected_version().map(|e| e.version_time.clone()),
+                        !v.has_current,
+                        v.trash_can && v.has_current,
+                    )
+                });
+                if app.model.ui.restore_in_flight.is_some() {
+                    app.model
+                        .ui
+                        .show_info(crate::logic::versions::restore_running_message());
+                } else if let Some((folder_id, path, Some(version_time), deleted, trash)) = target {
+                    let receive_only = app
+                        .model
+                        .syncthing
+                        .folders
+                        .iter()
+                        .any(|f| f.id == folder_id && f.folder_type == "receiveonly");
+                    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                    let saved =
+                        crate::logic::versions::list_time(&version_time, chrono::Local::now());
+                    app.model.ui.confirm_action = Some(ConfirmAction::RestoreVersion {
+                        trash_can_nested: trash && path.contains('/'),
+                        folder_id,
+                        path,
+                        name,
+                        version_time,
+                        saved,
+                        deleted,
+                        receive_only,
+                    });
+                } else {
+                    app.model
+                        .ui
+                        .show_warning(crate::logic::versions::select_version_to_restore_message());
+                }
                 return Ok(());
             }
             KeyCode::Char('[') | KeyCode::Char(']') => {

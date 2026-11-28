@@ -356,6 +356,7 @@ See `src/api.rs:43` for `BrowseItem` struct definition.
   - `clap` (CLI argument parsing)
   - `unicode-width` (text width calculations)
   - `codepage-437` (CP437 encoding for ANSI art)
+  - `similar` (diffs)
 
 ## Core Features
 
@@ -392,7 +393,9 @@ Display visual indicators for file/folder states following `<file|dir><status>` 
   - **CSV/TSV files**: Drawn as a table fitted to the pane by `logic::csv` and cut off at the pane edge (never wrapped) when it is still too wide with every column at 3; `r` toggles the raw source. `logic::file::RenderedView` names the formatted types and `logic::formatted::render` dispatches; JSON, CSV and TSV over `MAX_FORMATTED_BYTES` (2 MB) show raw under a notice
   - **Archives**: zip-family files, tar and tar.gz list as a summary line plus date, size and path per entry (`logic::archive`). `archive_kind` detects them from the first 8 KB, not the extension, and runs before the 20 MB size check. Entries sort by path components. Zips list from the central directory only and show the first 10,000 rows (totals cover all entries). Tarballs stop at 10,000 entries or 64 MB read (tar.gz also 8 times that unpacked) and say so. A rendered-format name (`.json`, `.csv`) never turns an archive listing into a rendered view. The listing is `FileInfoPopupState.archive`; `r` does nothing for it
   - **gzip**: a gzip that `archive_kind` doesn't call a tarball (`logic::gzip::is_plain_gzip`) is decompressed by `logic::gzip::gunzip_limited` (every member, first `MAX_GUNZIP_BYTES` = 20 MB of output, a damaged stream keeps what decoded) after the archive check and before the 20 MB size check, then decoded under its name without `.gz` (`inner_name`). `FileInfoPopupState.gzip` (`GzipNote`) holds that name and the truncated/incomplete flags; `FileInfoPopupState::view_path` returns it, so the rendered view and `r` follow the inner file. Titles read `Preview (gzip · JSON, r: raw | …)`
-  - **Versions**: a `Versions (N)` list under the metadata (`Current` first, then newest to oldest). `]` selects the next older entry (down the list) and `[` the next newer (up), both wrapping at the ends (`App::step_preview_version`); the version's contents show under the title prefix `Version i of n · saved … · modified … · `; the version is read from the folder's version store by host path (`path_map`), so an unmapped store shows a message instead
+  - **Versions**: a `Versions (N)` list under the metadata (`Current` first, then newest to oldest). `]` selects the next older entry (down the list) and `[` the next newer (up), both wrapping at the ends (`App::step_preview_version`); the version's diff shows under the title prefix `Version i of n · saved … · modified … · `; the version is read from the folder's version store by host path (`path_map`), so an unmapped store shows a message instead
+  - **Version diff**: on a selected version the right pane shows a diff to the current file (to the newest version for a deleted file), built by `logic::diff` with `similar` from both sides' decoded raw text, off the UI thread with a 1 s timeout, and kept as rows in `FileInfoPopupState` drawn like the text preview. Gutter of both line numbers, 3 lines of context, changed words highlighted. `d` toggles diff and contents (`app::versions`) and holds while stepping versions of the same file; `r` does nothing on the diff. Images, binary files, archives, ANSI art and texts over `MAX_FORMATTED_BYTES` show contents instead
+  - **Restore**: `R` on a selected version opens `ConfirmAction::RestoreVersion` (`y`/`n`/`Esc`); a Receive Only folder adds a local-change warning. The request (`ApiRequest::RestoreVersion`) always refetches the folder's version list and posts only when the path still has a version at that instant, because Syncthing archives the current file before failing on an unknown time. Outcomes `Restored`, `Gone` and `Failed(reason)` come back as `VersionRestored`; Restored rescans the path, refetches versions and returns the preview to `Current`. Works with an unmapped version store
   - **Stepping**: `Shift+↑/↓` (or `K`/`J` in vim mode) previews the previous/next file, skipping directories
   - **Open**: `o` opens the previewed file like `o` in the file list; the preview reloads after an editor returns
   - **ANSI art files**: Detected by extension (`.ans`/`.asc`/`.nfo`/`.diz`; an `.nfo`/`.diz` that is valid UTF-8 with a multi-byte character or starts with `<` is plain text), a character-art SAUCE record or content; CP437 or ISO-8859-1 (Amiga), drawn at the SAUCE canvas width (80 without one) and cut off at the pane edge, never wrapped; SGR colors in the CGA palette on black
@@ -473,7 +476,7 @@ CLI flags: `--debug`, `--vim`, `--config <path>`
 /rest/db/revert?folder=<id>                   # Revert receive-only folder
 /rest/db/localchanged?folder=<id>             # Get local changes (receive-only)
 /rest/db/need?folder=<id>                     # Get files needed from remote
-/rest/folder/versions?folder=<id>             # Saved versions by path (GET)
+/rest/folder/versions?folder=<id>             # Saved versions by path (GET); POST {path: versionTime} restores a version
 /rest/stats/folder                            # Folder statistics (matches web GUI)
 /rest/events?since=<id>&timeout=60            # Event stream (long-polling)
 /rest/system/log[?since=<RFC 3339>]           # Last 1000 log lines (2.x: level names; 1.x: numbers)
