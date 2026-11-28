@@ -1,5 +1,5 @@
 use anyhow::Result;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::atomic::Ordering;
@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 use tokio::time::{Duration, interval};
 
 use crate::api::{
-    BrowseItem, ConnectionStats, Device, FileDetails, FolderStatus, LocalChangedFile, LogLine,
-    NeedResponse, SyncthingClient, SystemStatus,
+    BrowseItem, ConnectionStats, Device, FileDetails, FileVersion, FolderStatus, LocalChangedFile,
+    LogLine, NeedResponse, SyncthingClient, SystemStatus, VersionsError,
 };
 use crate::utils;
 
@@ -87,6 +87,10 @@ pub(crate) enum RequestKey {
         sequence: u64,
     },
     SystemLog {
+        generation: u64,
+    },
+    FolderVersions {
+        folder_id: String,
         generation: u64,
     },
 }
@@ -169,6 +173,9 @@ pub enum ApiRequest {
         generation: u64,
         since: Option<String>,
     },
+
+    /// /rest/folder/versions for a folder, tagged with the generation that asked
+    GetFolderVersions { folder_id: String, generation: u64 },
 }
 
 impl ApiRequest {
@@ -179,6 +186,7 @@ impl ApiRequest {
             ApiRequest::GetFileInfo { priority, .. } => *priority,
             // Folder status polling is medium priority (background refresh)
             ApiRequest::GetFolderStatus { .. } => Priority::Medium,
+            ApiRequest::GetFolderVersions { .. } => Priority::Medium,
             ApiRequest::GetNeededFiles { page, .. } if *page > 1 => Priority::Low,
             // All other operations (SystemStatus, Devices, Rescan, etc) are high priority
             _ => Priority::High,
@@ -244,6 +252,13 @@ impl ApiRequest {
                 sequence: *sequence,
             },
             ApiRequest::GetSystemLog { generation, .. } => RequestKey::SystemLog {
+                generation: *generation,
+            },
+            ApiRequest::GetFolderVersions {
+                folder_id,
+                generation,
+            } => RequestKey::FolderVersions {
+                folder_id: folder_id.clone(),
                 generation: *generation,
             },
         }
@@ -327,6 +342,12 @@ pub enum ApiResponse {
     SystemLogResult {
         generation: u64,
         lines: Result<Vec<LogLine>, anyhow::Error>,
+    },
+
+    FolderVersions {
+        folder_id: String,
+        generation: u64,
+        result: Result<HashMap<String, Vec<FileVersion>>, VersionsError>,
     },
 }
 
@@ -634,6 +655,24 @@ impl ApiService {
                     log_debug(&format!("Failed to get the system log: {:#}", e));
                 }
                 ApiResponse::SystemLogResult { generation, lines }
+            }
+
+            ApiRequest::GetFolderVersions {
+                folder_id,
+                generation,
+            } => {
+                let result = client.get_folder_versions(&folder_id).await;
+                if let Err(e) = &result {
+                    log_debug(&format!(
+                        "Failed to get versions for {}: {:?}",
+                        folder_id, e
+                    ));
+                }
+                ApiResponse::FolderVersions {
+                    folder_id,
+                    generation,
+                    result,
+                }
             }
         }
     }

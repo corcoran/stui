@@ -72,6 +72,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         .filter(|_| out_of_sync_filter_active)
         .and_then(|id| app.model.syncthing.need_paging.get(id))
         .and_then(crate::logic::need_paging::need_paging_progress);
+    let versions_filter = app.model.ui.versions_filter.as_ref().map(|f| f.loading);
     let status_height = status_bar::calculate_status_height(
         size.width,
         &app.icon_renderer,
@@ -90,6 +91,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         pending_operations_count,
         out_of_sync_filter_active,
         out_of_sync_filter_progress,
+        versions_filter,
         &app.model.ui.folder_activity,
         &app.model.syncthing.last_folder_updates,
         app.model.syncthing.connected_device_count,
@@ -106,6 +108,14 @@ pub fn render(f: &mut Frame, app: &mut App) {
         ))
     );
 
+    let active_filter = if app.model.ui.versions_filter.is_some() {
+        legend::ActiveFilter::Versions
+    } else if app.model.ui.out_of_sync_filter.is_some() {
+        legend::ActiveFilter::OutOfSync
+    } else {
+        legend::ActiveFilter::None
+    };
+
     let layout_info = layout::calculate_layout(
         size,
         app.model.navigation.breadcrumb_trail.len(),
@@ -116,6 +126,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         status_height,
         search_visible,
         can_undelete,
+        active_filter,
     );
 
     // Render system info bar at the top
@@ -188,7 +199,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         };
 
         let displays: std::collections::HashMap<String, crate::logic::display::ItemDisplay> = level
-            .items
+            .display_items()
             .iter()
             .filter_map(|item| {
                 crate::logic::display::level_item_display(
@@ -201,6 +212,27 @@ pub fn render(f: &mut Frame, app: &mut App) {
             })
             .collect();
 
+        let counts: std::collections::HashMap<String, String> = app
+            .model
+            .syncthing
+            .versions
+            .get(&level.folder_id)
+            .and_then(|v| v.by_path.as_ref())
+            .map(|map| {
+                let prefix = level.prefix.as_deref().unwrap_or("");
+                level
+                    .display_items()
+                    .iter()
+                    .filter(|item| item.item_type != "FILE_INFO_TYPE_DIRECTORY")
+                    .filter_map(|item| {
+                        let n =
+                            crate::logic::versions::count(map, &format!("{prefix}{}", item.name));
+                        (n > 0).then(|| (item.name.clone(), app.icon_renderer.version_count(n)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         // Create temporary ListState for rendering
         let mut temp_state = ratatui::widgets::ListState::default();
         temp_state.select(level.selected_index);
@@ -210,6 +242,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
             &level.items,                  // Unfiltered source
             level.filtered_items.as_ref(), // Filtered view (if active)
             &displays,
+            &counts,
             &mut temp_state,
             &title,
             is_focused,
@@ -259,6 +292,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
             app.model.ui.search_mode,
             !app.model.ui.search_query.is_empty(),
             can_undelete,
+            active_filter,
         );
     }
 
@@ -282,6 +316,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         pending_operations_count,
         out_of_sync_filter_active,
         out_of_sync_filter_progress,
+        versions_filter,
         &app.model.ui.folder_activity,
         &app.model.syncthing.last_folder_updates,
         app.model.syncthing.connected_device_count,
@@ -540,5 +575,26 @@ mod tests {
         buf.set_string(0, 0, "text", Style::default().fg(Color::Green));
         maybe_dim_background(&mut buf, area, &model);
         assert_eq!(buf[(0, 0)].fg, Color::Green);
+    }
+
+    #[test]
+    fn test_deleted_row_is_not_drawn_as_loading() {
+        use crate::test_support::{create_test_app, file_item, view_folder_root};
+        let mut app = create_test_app();
+        view_folder_root(&mut app, "f", vec![file_item("a.txt")]);
+        let level = &mut app.model.navigation.breadcrumb_trail[0];
+        level.filtered_items = Some(vec![file_item("gone.txt")]);
+        level.deleted_rows.insert("gone.txt".to_string());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("gone.txt"));
+        assert!(text.contains("👻"), "no deleted icon drawn");
     }
 }

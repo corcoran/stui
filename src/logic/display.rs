@@ -18,6 +18,8 @@ pub enum ItemDisplay {
     },
     /// Deleted on this device in a Receive Only folder
     LocallyDeleted,
+    /// Gone from the folder; only saved versions remain
+    VersionsOnly,
 }
 
 /// Everything `item_display` reads about one item of a breadcrumb level
@@ -72,6 +74,9 @@ pub fn level_item_display(
     item: &BrowseItem,
     pending: &PendingChanges,
 ) -> Option<ItemDisplay> {
+    if level.deleted_rows.contains(&item.name) {
+        return Some(ItemDisplay::VersionsOnly);
+    }
     let path = breadcrumb_item_path(level.prefix.as_deref(), &item.name);
     item_display(&ItemInput {
         base: level.file_sync_states.get(&item.name).copied(),
@@ -99,6 +104,7 @@ pub fn sort_state(display: Option<ItemDisplay>) -> SyncState {
         Some(ItemDisplay::State(state)) => state,
         Some(ItemDisplay::Ignored { .. }) => SyncState::Ignored,
         Some(ItemDisplay::LocallyDeleted) => SyncState::LocalOnly,
+        Some(ItemDisplay::VersionsOnly) => SyncState::Unknown,
     }
 }
 
@@ -271,6 +277,7 @@ mod tests {
             direct_states: HashMap::new(),
             ignored_exists: HashMap::new(),
             translated_base_path: "/data/f".to_string(),
+            deleted_rows: Default::default(),
         };
         let mut pending = PendingChanges::default();
         pending.record(
@@ -318,6 +325,7 @@ mod tests {
             direct_states: HashMap::new(),
             ignored_exists: HashMap::from([("skipped.txt".to_string(), true)]),
             translated_base_path: "/data/f".to_string(),
+            deleted_rows: Default::default(),
         };
         model.syncing_files.insert(
             "f".to_string(),
@@ -386,5 +394,32 @@ mod tests {
             sort_state(Some(ItemDisplay::LocallyDeleted)),
             SyncState::LocalOnly
         );
+    }
+
+    #[test]
+    fn test_deleted_row_displays_versions_only() {
+        let model = SyncthingModel::new();
+        let level = BreadcrumbLevel {
+            folder_id: "f".to_string(),
+            folder_label: "f".to_string(),
+            folder_path: "/data/f".to_string(),
+            prefix: None,
+            items: vec![],
+            filtered_items: Some(vec![browse_item("gone.txt")]),
+            selected_index: Some(0),
+            file_sync_states: HashMap::from([("gone.txt".to_string(), SyncState::Synced)]),
+            direct_states: HashMap::new(),
+            ignored_exists: HashMap::new(),
+            translated_base_path: "/data/f".to_string(),
+            deleted_rows: HashSet::from(["gone.txt".to_string()]),
+        };
+        let display = level_item_display(
+            &model,
+            &level,
+            &browse_item("gone.txt"),
+            &PendingChanges::default(),
+        );
+        assert_eq!(display, Some(ItemDisplay::VersionsOnly));
+        assert_eq!(sort_state(display), SyncState::Unknown);
     }
 }

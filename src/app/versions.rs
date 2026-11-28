@@ -1,0 +1,2224 @@
+//! Saved versions: fetching and holding a folder's `/rest/folder/versions`
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use crate::App;
+use crate::api::{FileVersion, Folder, VersionsError};
+use crate::logic::display::level_sort_states;
+use crate::logic::need_paging::out_of_sync_dir_prefixes;
+use crate::logic::versioning::versions_location;
+use crate::logic::versions::{
+    FilteredLevel, filter_level, listable, newest_first, sort_rows, version_paths,
+};
+use crate::model::syncthing::ConnectionState;
+use crate::model::types::{PreviewVersions, VersionsFilterState};
+use crate::services::api::ApiRequest;
+
+/// Wait after a change before refetching, so a burst of finished items costs one request
+pub const VERSIONS_REFETCH_DELAY: Duration = Duration::from_secs(2);
+
+/// What `apply_folder_versions` did with a reply
+#[derive(Debug)]
+pub enum VersionsReply {
+    /// No entry for the folder, or the reply is for another generation
+    Dropped,
+    Stored,
+    Failed(VersionsError),
+}
+
+/// What `v` in the breadcrumbs did
+#[derive(Debug)]
+pub enum VersionsToggle {
+    /// The filter is on, from versions already held
+    On,
+    /// The filter is off
+    Off,
+    /// The filter waits for the versions it requested
+    Loading,
+    /// The filter was still waiting for versions and is off
+    Cancelled,
+    VersioningOff,
+    External,
+    Paused,
+    NoVersions,
+}
+
+/// How a reply ended the versions filter's wait
+#[derive(Debug)]
+pub enum FilterReply {
+    On,
+    NoVersions,
+    Failed(VersionsError),
+}
+
+impl App {
+    /// Turn the versions filter on or off. Off, External and paused versioning are read from
+    /// the folder config and send no request. With the folder's versions held the filter is on
+    /// at once and they are fetched again; without them it waits for the fetch. A filter left
+    /// on for another folder counts as off.
+    pub fn toggle_versions_filter(&mut self) -> VersionsToggle {
+        let shown = self
+            .model
+            .navigation
+            .breadcrumb_trail
+            .first()
+            .map(|level| level.folder_id.as_str());
+        let current = self
+            .model
+            .ui
+            .versions_filter
+            .as_ref()
+            .map(|f| (Some(f.folder_id.as_str()) == shown, f.loading));
+        match current {
+            Some((true, true)) => {
+                self.model.ui.versions_filter = None;
+                return VersionsToggle::Cancelled;
+            }
+            Some((true, false)) => {
+                self.clear_versions_filter(true, None);
+                return VersionsToggle::Off;
+            }
+            Some((false, _)) => self.model.ui.versions_filter = None,
+            None => {}
+        }
+        if self.model.navigation.focus_level == 0 {
+            return VersionsToggle::Off;
+        }
+        let Some(folder) = self
+            .model
+            .navigation
+            .breadcrumb_trail
+            .first()
+            .and_then(|level| {
+                self.model
+                    .syncthing
+                    .folders
+                    .iter()
+                    .find(|f| f.id == level.folder_id)
+            })
+        else {
+            return VersionsToggle::Off;
+        };
+        match folder.versioning.versioning_type.as_str() {
+            "" => return VersionsToggle::VersioningOff,
+            "external" => return VersionsToggle::External,
+            _ if folder.paused => return VersionsToggle::Paused,
+            _ => {}
+        }
+        let folder_id = folder.id.clone();
+        let held_empty = self
+            .model
+            .syncthing
+            .versions
+            .get(&folder_id)
+            .and_then(|v| v.by_path.as_ref())
+            .map(|map| map.is_empty());
+        self.request_folder_versions(&folder_id);
+        if held_empty == Some(true) {
+            return VersionsToggle::NoVersions;
+        }
+
+        if !self.model.ui.search_query.is_empty() || self.model.ui.search_mode {
+            self.clear_search(Some("Search cleared - versions filter active"));
+        }
+        if self.model.ui.out_of_sync_filter.is_some() {
+            self.clear_out_of_sync_filter(true, Some("Filter cleared - versions filter active"));
+        }
+        self.cancel_pending_toggle();
+
+        let loading = held_empty.is_none();
+        self.model.ui.versions_filter = Some(VersionsFilterState { folder_id, loading });
+        if loading {
+            VersionsToggle::Loading
+        } else {
+            self.apply_versions_filter();
+            VersionsToggle::On
+        }
+    }
+
+    /// Rebuild every level's rows from the held versions, sorted like the file list. Each
+    /// level keeps its selected row by name, else selects its first row.
+    pub fn apply_versions_filter(&mut self) {
+        let Some(filter) = self
+            .model
+            .ui
+            .versions_filter
+            .as_ref()
+            .filter(|f| !f.loading)
+        else {
+            return;
+        };
+        let Some(map) = self
+            .model
+            .syncthing
+            .versions
+            .get(&filter.folder_id)
+            .and_then(|v| v.by_path.as_ref())
+        else {
+            return;
+        };
+        let dir_prefixes = out_of_sync_dir_prefixes(map.keys());
+        let (mode, reverse) = (self.model.ui.sort_mode, self.model.ui.sort_reverse);
+        for level in &mut self.model.navigation.breadcrumb_trail {
+            if level.folder_id != filter.folder_id {
+                continue;
+            }
+            let selected = level.selected_item().map(|item| item.name.clone());
+            let FilteredLevel { mut rows, deleted } =
+                filter_level(&level.items, level.prefix.as_deref(), map, &dir_prefixes);
+            let states = level_sort_states(&self.model.syncthing, level, &self.model.pending);
+            sort_rows(&mut rows, &deleted, mode, reverse, &states);
+            level.filtered_items = Some(rows);
+            level.deleted_rows = deleted;
+            Self::restore_selection_in_filtered_items(level, selected);
+        }
+    }
+
+    /// Turn the versions filter off. A level opened from a deleted directory row doesn't exist
+    /// without the filter, so the trail is cut before the first such level and focus moves to
+    /// the deepest level left.
+    pub fn clear_versions_filter(&mut self, preserve_selection: bool, toast: Option<&str>) {
+        self.model.ui.versions_filter = None;
+        let nav = &mut self.model.navigation;
+        let trail = &nav.breadcrumb_trail;
+        let cut = (1..trail.len()).find(|&i| {
+            let parent = &trail[i - 1];
+            trail[i]
+                .prefix
+                .as_deref()
+                .and_then(|p| p.strip_prefix(parent.prefix.as_deref().unwrap_or("")))
+                .is_some_and(|rest| parent.deleted_rows.contains(rest.trim_end_matches('/')))
+        });
+        if let Some(cut) = cut {
+            nav.breadcrumb_trail.truncate(cut);
+            nav.focus_level = nav.focus_level.min(cut);
+        }
+        for level in &mut nav.breadcrumb_trail {
+            let selected = level
+                .selected_item()
+                .filter(|_| preserve_selection)
+                .map(|item| item.name.clone());
+            level.filtered_items = None;
+            level.deleted_rows.clear();
+            Self::restore_selection_in_filtered_items(level, selected);
+        }
+        if let Some(msg) = toast {
+            self.model.ui.show_info(msg.to_string());
+        }
+    }
+
+    /// End the filter's wait for `folder_id`'s versions: `On` once they arrive, `NoVersions`
+    /// or `Failed` with the filter off. A stored reply while the filter is on refilters.
+    pub fn finish_versions_filter(
+        &mut self,
+        folder_id: &str,
+        reply: &VersionsReply,
+    ) -> Option<FilterReply> {
+        let loading = match &self.model.ui.versions_filter {
+            Some(filter) if filter.folder_id == folder_id => filter.loading,
+            _ => return None,
+        };
+        match reply {
+            VersionsReply::Dropped => None,
+            VersionsReply::Stored if !loading => {
+                self.apply_versions_filter();
+                None
+            }
+            VersionsReply::Failed(_) if !loading => None,
+            VersionsReply::Stored => {
+                let empty = self
+                    .model
+                    .syncthing
+                    .versions
+                    .get(folder_id)
+                    .and_then(|v| v.by_path.as_ref())
+                    .is_none_or(|map| map.is_empty());
+                if empty {
+                    self.model.ui.versions_filter = None;
+                    return Some(FilterReply::NoVersions);
+                }
+                if let Some(filter) = &mut self.model.ui.versions_filter {
+                    filter.loading = false;
+                }
+                self.apply_versions_filter();
+                Some(FilterReply::On)
+            }
+            VersionsReply::Failed(error) => {
+                self.model.ui.versions_filter = None;
+                Some(FilterReply::Failed(error.clone()))
+            }
+        }
+    }
+
+    /// Fetch the versions of a folder opened in the breadcrumbs, when Syncthing can list them
+    pub fn start_folder_versions(&mut self, folder_id: &str) {
+        if self
+            .model
+            .syncthing
+            .folders
+            .iter()
+            .any(|f| f.id == folder_id && listable(f))
+        {
+            self.request_folder_versions(folder_id);
+        }
+    }
+
+    /// Schedule a refetch of a held folder's versions `VERSIONS_REFETCH_DELAY` after `now`,
+    /// replacing any earlier schedule
+    pub fn note_versions_changed(&mut self, folder_id: &str, now: Instant) {
+        if let Some(entry) = self.model.syncthing.versions.get_mut(folder_id) {
+            entry.refetch_at = Some(now + VERSIONS_REFETCH_DELAY);
+        }
+    }
+
+    /// Forget every folder's versions; replies still in flight are dropped on arrival
+    pub fn drop_folder_versions(&mut self) {
+        self.model.syncthing.versions.clear();
+    }
+
+    /// Fetch a folder's versions. While a fetch is in flight this queues one more instead.
+    pub fn request_folder_versions(&mut self, folder_id: &str) {
+        let syncthing = &mut self.model.syncthing;
+        let entry = syncthing.versions.entry(folder_id.to_string()).or_default();
+        if entry.in_flight {
+            entry.queued = true;
+            return;
+        }
+        syncthing.versions_generation += 1;
+        let generation = syncthing.versions_generation;
+        entry.generation = generation;
+        entry.in_flight = true;
+        let _ = self.api_tx.send(ApiRequest::GetFolderVersions {
+            folder_id: folder_id.to_string(),
+            generation,
+        });
+    }
+
+    /// Store a reply for the request in flight and send a queued fetch
+    pub fn apply_folder_versions(
+        &mut self,
+        folder_id: &str,
+        generation: u64,
+        result: Result<HashMap<String, Vec<FileVersion>>, VersionsError>,
+    ) -> VersionsReply {
+        let Some(entry) = self.model.syncthing.versions.get_mut(folder_id) else {
+            return VersionsReply::Dropped;
+        };
+        if entry.generation != generation {
+            return VersionsReply::Dropped;
+        }
+        entry.in_flight = false;
+        let reply = match result {
+            Ok(map) => {
+                entry.by_path = Some(newest_first(map));
+                VersionsReply::Stored
+            }
+            Err(e) => VersionsReply::Failed(e),
+        };
+        if std::mem::take(&mut entry.queued) {
+            self.request_folder_versions(folder_id);
+        }
+        if matches!(reply, VersionsReply::Stored) {
+            self.refresh_preview_versions(folder_id);
+        }
+        reply
+    }
+
+    /// Rebuild the open preview's version list from newly stored versions. A preview on
+    /// Current (or without a list) keeps showing Current; one showing a version is left alone.
+    fn refresh_preview_versions(&mut self, folder_id: &str) {
+        let Some(popup) = self.model.ui.file_info_popup.as_ref() else {
+            return;
+        };
+        if popup.folder_id != folder_id
+            || popup
+                .versions
+                .as_ref()
+                .is_some_and(|v| v.selected.is_some())
+        {
+            return;
+        }
+        let Some(folder) = self.model.syncthing.get_folder(folder_id) else {
+            return;
+        };
+        let rebuilt = self.preview_versions(folder, &popup.file_path);
+        if let Some(popup) = self.model.ui.file_info_popup.as_mut() {
+            popup.versions = rebuilt;
+        }
+    }
+
+    /// The saved versions held for `file_path`, for its preview. A file the focused level
+    /// lists only as saved versions has no Current and opens on its newest version.
+    pub(crate) fn preview_versions(
+        &self,
+        folder: &Folder,
+        file_path: &str,
+    ) -> Option<PreviewVersions> {
+        let entries = self
+            .model
+            .syncthing
+            .versions
+            .get(&folder.id)?
+            .by_path
+            .as_ref()?
+            .get(file_path)
+            .filter(|entries| !entries.is_empty())?;
+        let nav = &self.model.navigation;
+        let deleted = nav
+            .focus_level
+            .checked_sub(1)
+            .and_then(|i| nav.breadcrumb_trail.get(i))
+            .is_some_and(|level| {
+                level.folder_id == folder.id
+                    && file_path
+                        .strip_prefix(level.prefix.as_deref().unwrap_or(""))
+                        .is_some_and(|name| level.deleted_rows.contains(name))
+            });
+        let tilde = self
+            .model
+            .syncthing
+            .system_status
+            .as_ref()
+            .and_then(|s| s.tilde.as_deref());
+        Some(PreviewVersions {
+            entries: entries.clone(),
+            has_current: !deleted,
+            selected: deleted.then_some(0),
+            location: versions_location(&folder.versioning, &folder.path, tilde, &self.path_map),
+            trash_can: folder.versioning.versioning_type == "trashcan",
+        })
+    }
+
+    /// Move down the preview's version list (`older`: to the next older entry) or up (to the
+    /// next newer one). The list reads `Current` (when the file exists), then the versions
+    /// newest to oldest, and wraps at both ends. Returns whether the selection moved; a list
+    /// of one entry never moves.
+    pub async fn step_preview_version(&mut self, older: bool) -> bool {
+        let Some(versions) = self
+            .model
+            .ui
+            .file_info_popup
+            .as_mut()
+            .and_then(|popup| popup.versions.as_mut())
+        else {
+            return false;
+        };
+        let offset = usize::from(versions.has_current);
+        let len = versions.entries.len() + offset;
+        if len < 2 {
+            return false;
+        }
+        // Position in the list: 0 is Current when there is one
+        let position = match versions.selected {
+            Some(i) => i + offset,
+            None => 0,
+        };
+        let next = if older {
+            (position + 1) % len
+        } else {
+            (position + len - 1) % len
+        };
+        versions.selected = next.checked_sub(offset);
+        self.load_preview_entry().await;
+        true
+    }
+
+    /// Name and directory flag of the focused level's selected row when it exists only as
+    /// saved versions
+    pub fn selected_deleted_row(&self) -> Option<(String, bool)> {
+        let level = self
+            .model
+            .navigation
+            .focus_level
+            .checked_sub(1)
+            .and_then(|i| self.model.navigation.breadcrumb_trail.get(i))?;
+        let item = level.selected_item()?;
+        level.deleted_rows.contains(&item.name).then(|| {
+            (
+                item.name.clone(),
+                item.item_type == "FILE_INFO_TYPE_DIRECTORY",
+            )
+        })
+    }
+
+    /// Where the selected deleted row is stored on this machine: a file's newest version
+    /// (the first of its `version_paths` that exists), a directory's path under the versions
+    /// location. `None` when the location is not mapped to this machine.
+    pub fn deleted_row_host_path(&self) -> Option<String> {
+        let (name, is_dir) = self.selected_deleted_row()?;
+        let level = self
+            .model
+            .navigation
+            .breadcrumb_trail
+            .get(self.model.navigation.focus_level.checked_sub(1)?)?;
+        let folder = self.model.syncthing.get_folder(&level.folder_id)?;
+        let tilde = self
+            .model
+            .syncthing
+            .system_status
+            .as_ref()
+            .and_then(|s| s.tilde.as_deref());
+        let location = versions_location(&folder.versioning, &folder.path, tilde, &self.path_map);
+        let root = location.host?;
+        let root = root.trim_end_matches('/');
+        let path = format!("{}{}", level.prefix.as_deref().unwrap_or(""), name);
+        if is_dir {
+            return Some(format!("{root}/{path}"));
+        }
+        let newest = self
+            .model
+            .syncthing
+            .versions
+            .get(&folder.id)
+            .and_then(|v| v.by_path.as_ref())
+            .and_then(|by_path| by_path.get(&path))
+            .and_then(|entries| entries.first());
+        let Some(newest) = newest else {
+            return Some(format!("{root}/{path}"));
+        };
+        let candidates = version_paths(&path, &newest.version_time);
+        let found = candidates
+            .iter()
+            .find(|rel| std::path::Path::new(&format!("{root}/{rel}")).exists())
+            .or_else(|| candidates.first())?;
+        Some(format!("{root}/{found}"))
+    }
+
+    /// While connected, send each fetch whose `refetch_at` has passed. The first poll after
+    /// a disconnect fetches every held folder, since changes made meanwhile sent no event.
+    pub fn poll_folder_versions(&mut self, now: Instant) {
+        if self.model.syncthing.connection_state != ConnectionState::Connected {
+            self.model.syncthing.versions_missed_connection = true;
+            return;
+        }
+        if std::mem::take(&mut self.model.syncthing.versions_missed_connection) {
+            let held: Vec<String> = self.model.syncthing.versions.keys().cloned().collect();
+            for folder_id in held {
+                self.request_folder_versions(&folder_id);
+            }
+        }
+        let due: Vec<String> = self
+            .model
+            .syncthing
+            .versions
+            .iter_mut()
+            .filter(|(_, v)| v.refetch_at.is_some_and(|at| at <= now))
+            .map(|(id, v)| {
+                v.refetch_at = None;
+                id.clone()
+            })
+            .collect();
+        for folder_id in due {
+            self.request_folder_versions(&folder_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VersionsReply;
+    use crate::App;
+    use crate::api::{FileVersion, VersionsError};
+    use crate::handlers::handle_api_response;
+    use crate::model::syncthing::ConnectionState;
+    use crate::services::api::{ApiRequest, ApiResponse};
+    use crate::test_support::create_test_app_with_api_rx;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    fn setup() -> (App, UnboundedReceiver<ApiRequest>) {
+        let (mut app, rx) = create_test_app_with_api_rx();
+        app.model.syncthing.connection_state = ConnectionState::Connected;
+        (app, rx)
+    }
+
+    fn version(time: &str) -> FileVersion {
+        FileVersion {
+            version_time: time.to_string(),
+            mod_time: time.to_string(),
+            size: 1,
+        }
+    }
+
+    fn map() -> HashMap<String, Vec<FileVersion>> {
+        HashMap::from([(
+            "a.txt".to_string(),
+            vec![
+                version("2026-01-01T10:00:00Z"),
+                version("2026-01-02T10:00:00Z"),
+            ],
+        )])
+    }
+
+    /// Folder id and generation of the next queued versions request
+    fn sent_versions(rx: &mut UnboundedReceiver<ApiRequest>) -> Option<(String, u64)> {
+        match rx.try_recv().ok()? {
+            ApiRequest::GetFolderVersions {
+                folder_id,
+                generation,
+            } => Some((folder_id, generation)),
+            other => panic!("unexpected request {other:?}"),
+        }
+    }
+
+    /// Entry for `f1` holding `map()` with its request consumed
+    fn loaded() -> (App, UnboundedReceiver<ApiRequest>) {
+        let (mut app, mut rx) = setup();
+        app.request_folder_versions("f1");
+        sent_versions(&mut rx);
+        app.apply_folder_versions("f1", 1, Ok(map()));
+        (app, rx)
+    }
+
+    #[test]
+    fn test_request_sends_with_new_generation() {
+        let (mut app, mut rx) = setup();
+        app.request_folder_versions("f1");
+        assert_eq!(sent_versions(&mut rx), Some(("f1".to_string(), 1)));
+        let entry = &app.model.syncthing.versions["f1"];
+        assert!(entry.in_flight);
+        assert_eq!(entry.generation, 1);
+        assert_eq!(app.model.syncthing.versions_generation, 1);
+    }
+
+    #[test]
+    fn test_request_while_in_flight_queues_one() {
+        let (mut app, mut rx) = setup();
+        app.request_folder_versions("f1");
+        app.request_folder_versions("f1");
+        assert_eq!(sent_versions(&mut rx), Some(("f1".to_string(), 1)));
+        assert_eq!(sent_versions(&mut rx), None);
+        assert!(app.model.syncthing.versions["f1"].queued);
+
+        app.apply_folder_versions("f1", 1, Ok(map()));
+        assert_eq!(sent_versions(&mut rx), Some(("f1".to_string(), 2)));
+        assert_eq!(sent_versions(&mut rx), None);
+        assert!(!app.model.syncthing.versions["f1"].queued);
+    }
+
+    #[test]
+    fn test_reply_stores_newest_first() {
+        let (app, _rx) = loaded();
+        let entry = &app.model.syncthing.versions["f1"];
+        assert!(!entry.in_flight);
+        let list = &entry.by_path.as_ref().unwrap()["a.txt"];
+        assert_eq!(list[0].version_time, "2026-01-02T10:00:00Z");
+    }
+
+    #[test]
+    fn test_reply_with_other_generation_is_dropped() {
+        let (mut app, mut rx) = setup();
+        app.request_folder_versions("f1");
+        sent_versions(&mut rx);
+        let reply = app.apply_folder_versions("f1", 7, Ok(map()));
+        assert!(matches!(reply, VersionsReply::Dropped));
+        let entry = &app.model.syncthing.versions["f1"];
+        assert!(entry.by_path.is_none());
+        assert!(entry.in_flight);
+    }
+
+    #[test]
+    fn test_reply_without_entry_is_dropped() {
+        let (mut app, _rx) = setup();
+        let reply = app.apply_folder_versions("nope", 1, Ok(map()));
+        assert!(matches!(reply, VersionsReply::Dropped));
+        assert!(app.model.syncthing.versions.is_empty());
+    }
+
+    #[test]
+    fn test_error_keeps_held_versions() {
+        let (mut app, mut rx) = loaded();
+        app.request_folder_versions("f1");
+        sent_versions(&mut rx);
+        let reply = app.apply_folder_versions("f1", 2, Err(VersionsError::Paused));
+        assert!(matches!(
+            reply,
+            VersionsReply::Failed(VersionsError::Paused)
+        ));
+        let entry = &app.model.syncthing.versions["f1"];
+        assert!(entry.by_path.is_some());
+        assert!(!entry.in_flight);
+    }
+
+    #[test]
+    fn test_poll_sends_due_refetch() {
+        let (mut app, mut rx) = loaded();
+        let now = Instant::now();
+        app.model
+            .syncthing
+            .versions
+            .get_mut("f1")
+            .unwrap()
+            .refetch_at = Some(now - Duration::from_secs(1));
+        app.poll_folder_versions(now);
+        assert_eq!(sent_versions(&mut rx), Some(("f1".to_string(), 2)));
+        assert_eq!(sent_versions(&mut rx), None);
+        assert!(app.model.syncthing.versions["f1"].refetch_at.is_none());
+    }
+
+    #[test]
+    fn test_poll_waits_until_due() {
+        let (mut app, mut rx) = loaded();
+        let now = Instant::now();
+        app.model
+            .syncthing
+            .versions
+            .get_mut("f1")
+            .unwrap()
+            .refetch_at = Some(now + Duration::from_secs(1));
+        app.poll_folder_versions(now);
+        assert_eq!(sent_versions(&mut rx), None);
+        assert!(app.model.syncthing.versions["f1"].refetch_at.is_some());
+    }
+
+    #[test]
+    fn test_poll_pauses_while_disconnected() {
+        let (mut app, mut rx) = loaded();
+        let now = Instant::now();
+        app.model
+            .syncthing
+            .versions
+            .get_mut("f1")
+            .unwrap()
+            .refetch_at = Some(now - Duration::from_secs(1));
+        app.model.syncthing.connection_state = ConnectionState::Connecting {
+            attempt: 1,
+            last_error: None,
+            next_retry_secs: 5,
+        };
+        app.poll_folder_versions(now);
+        assert_eq!(sent_versions(&mut rx), None);
+        assert!(app.model.syncthing.versions["f1"].refetch_at.is_some());
+    }
+
+    #[test]
+    fn test_handler_applies_reply() {
+        let (mut app, mut rx) = setup();
+        app.request_folder_versions("f1");
+        sent_versions(&mut rx);
+        handle_api_response(
+            &mut app,
+            ApiResponse::FolderVersions {
+                folder_id: "f1".to_string(),
+                generation: 1,
+                result: Ok(map()),
+            },
+        );
+        assert!(app.model.syncthing.versions["f1"].by_path.is_some());
+    }
+
+    // ========================================
+    // WHEN VERSIONS ARE FETCHED AND DROPPED
+    // ========================================
+
+    fn folder_of(id: &str, kind: &str, paused: bool) -> crate::api::Folder {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "path": "/data/f", "paused": paused, "type": "sendreceive",
+            "versioning": {"type": kind}
+        }))
+        .unwrap()
+    }
+
+    /// App with folder `f1` of the given versioning, selected, browsing answered by a stub
+    async fn app_with(kind: &str, paused: bool) -> (App, UnboundedReceiver<ApiRequest>) {
+        let url = crate::test_http::spawn_json_stub("[]").await;
+        let (mut app, rx) = crate::test_support::create_test_app_at(&url);
+        app.model.syncthing.connection_state = ConnectionState::Connected;
+        app.model.set_folders(vec![folder_of("f1", kind, paused)]);
+        app.model.navigation.folders_state_selection = Some(0);
+        (app, rx)
+    }
+
+    fn versions_requests(rx: &mut UnboundedReceiver<ApiRequest>) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|r| matches!(r, ApiRequest::GetFolderVersions { .. }))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn test_opening_breadcrumbs_fetches_versions() {
+        let (mut app, mut rx) = app_with("simple", false).await;
+        app.load_root_level(false).await.unwrap();
+        assert_eq!(app.model.navigation.focus_level, 1);
+        assert_eq!(versions_requests(&mut rx), 1);
+    }
+
+    #[tokio::test]
+    async fn test_enter_folder_fetches_versions() {
+        let (mut app, mut rx) = app_with("staggered", false).await;
+        app.enter_folder("f1").await.unwrap();
+        assert_eq!(versions_requests(&mut rx), 1);
+    }
+
+    #[tokio::test]
+    async fn test_preview_only_root_does_not_fetch() {
+        let (mut app, mut rx) = app_with("simple", false).await;
+        app.load_root_level(true).await.unwrap();
+        assert_eq!(versions_requests(&mut rx), 0);
+        assert!(app.model.syncthing.versions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_off_external_paused_do_not_fetch() {
+        for (kind, paused) in [("", false), ("external", false), ("simple", true)] {
+            let (mut app, mut rx) = app_with(kind, paused).await;
+            app.load_root_level(false).await.unwrap();
+            assert_eq!(versions_requests(&mut rx), 0, "{kind:?} paused={paused}");
+            assert!(app.model.syncthing.versions.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_note_changed_pushes_refetch_back() {
+        let (mut app, mut rx) = loaded();
+        let t0 = Instant::now();
+        app.note_versions_changed("f1", t0);
+        app.note_versions_changed("f1", t0 + Duration::from_secs(1));
+        let at = app.model.syncthing.versions["f1"].refetch_at;
+        assert_eq!(at, Some(t0 + Duration::from_secs(3)));
+
+        app.poll_folder_versions(t0 + Duration::from_secs(2));
+        assert_eq!(versions_requests(&mut rx), 0);
+        app.poll_folder_versions(t0 + Duration::from_secs(3));
+        assert_eq!(versions_requests(&mut rx), 1);
+    }
+
+    #[test]
+    fn test_note_changed_without_held_versions_does_nothing() {
+        let (mut app, _rx) = setup();
+        app.note_versions_changed("f1", Instant::now());
+        assert!(app.model.syncthing.versions.is_empty());
+    }
+
+    #[test]
+    fn test_item_finished_schedules_refetch() {
+        let (mut app, _rx) = loaded();
+        crate::handlers::handle_cache_invalidation(
+            &mut app,
+            crate::test_support::item_finished("f1", "a.txt"),
+        );
+        assert!(app.model.syncthing.versions["f1"].refetch_at.is_some());
+    }
+
+    #[test]
+    fn test_failed_item_finished_does_not_schedule() {
+        let (mut app, _rx) = loaded();
+        crate::handlers::handle_cache_invalidation(
+            &mut app,
+            crate::test_support::item_failed("f1", "a.txt"),
+        );
+        assert!(app.model.syncthing.versions["f1"].refetch_at.is_none());
+    }
+
+    #[test]
+    fn test_item_finished_without_held_versions_does_nothing() {
+        let (mut app, _rx) = setup();
+        crate::handlers::handle_cache_invalidation(
+            &mut app,
+            crate::test_support::item_finished("f1", "a.txt"),
+        );
+        assert!(app.model.syncthing.versions.is_empty());
+    }
+
+    #[test]
+    fn test_leaving_cleaning_refetches() {
+        let (mut app, mut rx) = loaded();
+        handle_api_response(
+            &mut app,
+            crate::test_support::status_result("f1", "cleaning"),
+        );
+        assert_eq!(versions_requests(&mut rx), 0);
+        let later = Instant::now() + Duration::from_millis(5);
+        handle_api_response(
+            &mut app,
+            crate::test_support::status_result_at("f1", "idle", later),
+        );
+        assert_eq!(versions_requests(&mut rx), 1);
+    }
+
+    #[test]
+    fn test_leaving_cleaning_without_held_versions_does_nothing() {
+        let (mut app, mut rx) = setup();
+        handle_api_response(
+            &mut app,
+            crate::test_support::status_result("f1", "cleaning"),
+        );
+        let later = Instant::now() + Duration::from_millis(5);
+        handle_api_response(
+            &mut app,
+            crate::test_support::status_result_at("f1", "idle", later),
+        );
+        assert_eq!(versions_requests(&mut rx), 0);
+        assert!(app.model.syncthing.versions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_config_change_refetches_or_drops() {
+        let (mut app, mut rx) = loaded();
+        app.model
+            .set_folders(vec![folder_of("f1", "simple", false)]);
+
+        app.apply_folder_config(vec![folder_of("f1", "staggered", false)])
+            .await;
+        assert_eq!(versions_requests(&mut rx), 1);
+        assert!(app.model.syncthing.versions.contains_key("f1"));
+
+        app.apply_folder_config(vec![folder_of("f1", "", false)])
+            .await;
+        assert!(app.model.syncthing.versions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_config_change_dropping_folder_drops_versions() {
+        let (mut app, _rx) = loaded();
+        app.model
+            .set_folders(vec![folder_of("f1", "simple", false)]);
+        app.apply_folder_config(vec![]).await;
+        assert!(app.model.syncthing.versions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_unchanged_config_keeps_versions_without_fetching() {
+        let (mut app, mut rx) = loaded();
+        app.model
+            .set_folders(vec![folder_of("f1", "simple", false)]);
+        app.apply_folder_config(vec![folder_of("f1", "simple", false)])
+            .await;
+        assert_eq!(versions_requests(&mut rx), 0);
+        assert!(app.model.syncthing.versions.contains_key("f1"));
+    }
+
+    #[tokio::test]
+    async fn test_back_to_folder_list_drops_versions() {
+        let (mut app, _rx) = app_with("simple", false).await;
+        app.load_root_level(false).await.unwrap();
+        assert!(app.model.syncthing.versions.contains_key("f1"));
+        app.go_back();
+        assert_eq!(app.model.navigation.focus_level, 0);
+        assert!(app.model.syncthing.versions.is_empty());
+    }
+
+    // ========================================
+    // FILTER
+    // ========================================
+
+    use super::VersionsToggle;
+    use crate::api::BrowseItem;
+    use crate::model::ui::ToastKind;
+    use crate::test_support::{dir_item, file_item, paths, view_folder_root};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    /// Rows of the root under the filter for `tree_versions()`
+    const ROWS: [&str; 4] = ["docs", "old", "a.txt", "gone.txt"];
+
+    /// Folder `f1`, labelled Notes
+    fn notes(kind: &str, paused: bool) -> crate::api::Folder {
+        serde_json::from_value(serde_json::json!({
+            "id": "f1", "label": "Notes", "path": "/data/f1", "paused": paused,
+            "type": "sendreceive", "versioning": {"type": kind}
+        }))
+        .unwrap()
+    }
+
+    /// A file at the root, one in `docs/`, a deleted file and a deleted directory
+    fn tree_versions() -> HashMap<String, Vec<FileVersion>> {
+        ["a.txt", "docs/c.txt", "gone.txt", "old/x.txt"]
+            .into_iter()
+            .map(|p| (p.to_string(), vec![version("2026-01-01T10:00:00Z")]))
+            .collect()
+    }
+
+    /// Breadcrumbs at the root of Notes with the given versioning, no versions held
+    fn browsing(kind: &str, paused: bool) -> (App, UnboundedReceiver<ApiRequest>) {
+        let (mut app, rx) = setup();
+        app.model.set_folders(vec![notes(kind, paused)]);
+        view_folder_root(
+            &mut app,
+            "f1",
+            vec![
+                file_item("a.txt"),
+                file_item("b.txt"),
+                dir_item("docs"),
+                dir_item("empty"),
+            ],
+        );
+        (app, rx)
+    }
+
+    /// `browsing` Simple versioning holding `versions`, its request consumed
+    fn browsing_holding(
+        versions: HashMap<String, Vec<FileVersion>>,
+    ) -> (App, UnboundedReceiver<ApiRequest>) {
+        let (mut app, mut rx) = browsing("simple", false);
+        app.request_folder_versions("f1");
+        let (_, generation) = sent_versions(&mut rx).unwrap();
+        app.apply_folder_versions("f1", generation, Ok(versions));
+        (app, rx)
+    }
+
+    fn browsing_held() -> (App, UnboundedReceiver<ApiRequest>) {
+        browsing_holding(tree_versions())
+    }
+
+    async fn press(app: &mut App, code: KeyCode) {
+        press_with(app, code, KeyModifiers::NONE).await;
+    }
+
+    async fn press_with(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        crate::handlers::handle_key(app, KeyEvent::new(code, modifiers))
+            .await
+            .unwrap();
+    }
+
+    fn reply(
+        app: &mut App,
+        generation: u64,
+        result: Result<HashMap<String, Vec<FileVersion>>, VersionsError>,
+    ) {
+        handle_api_response(
+            app,
+            ApiResponse::FolderVersions {
+                folder_id: "f1".to_string(),
+                generation,
+                result,
+            },
+        );
+    }
+
+    fn rows(app: &App, level: usize) -> Vec<String> {
+        app.model.navigation.breadcrumb_trail[level]
+            .display_items()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect()
+    }
+
+    fn selected(app: &App, level: usize) -> Option<String> {
+        app.model.navigation.breadcrumb_trail[level]
+            .selected_item()
+            .map(|i| i.name.clone())
+    }
+
+    fn toast(app: &App) -> Option<(String, ToastKind)> {
+        app.model
+            .ui
+            .toast
+            .as_ref()
+            .map(|t| (t.message.clone(), t.kind))
+    }
+
+    fn unfiltered(app: &App) -> bool {
+        app.model
+            .navigation
+            .breadcrumb_trail
+            .iter()
+            .all(|l| l.filtered_items.is_none() && l.deleted_rows.is_empty())
+    }
+
+    /// Open a level for `prefix` below the focused one, as `enter_directory` would
+    fn push_level(app: &mut App, prefix: &str, items: Vec<BrowseItem>) {
+        let mut level = app.model.navigation.breadcrumb_trail[0].clone();
+        level.prefix = Some(prefix.to_string());
+        level.selected_index = if items.is_empty() { None } else { Some(0) };
+        level.items = items;
+        level.filtered_items = None;
+        level.deleted_rows.clear();
+        level.file_sync_states.clear();
+        app.model.navigation.breadcrumb_trail.push(level);
+        app.model.navigation.focus_level += 1;
+    }
+
+    #[test]
+    fn test_v_with_held_versions_filters_at_once_and_refetches() {
+        let (mut app, mut rx) = browsing_held();
+        assert!(matches!(app.toggle_versions_filter(), VersionsToggle::On));
+        assert_eq!(rows(&app, 0), ROWS);
+        assert_eq!(
+            app.model.navigation.breadcrumb_trail[0].deleted_rows,
+            paths(&["old", "gone.txt"])
+        );
+        let filter = app.model.ui.versions_filter.as_ref().expect("filter on");
+        assert_eq!(filter.folder_id, "f1");
+        assert!(!filter.loading);
+        assert_eq!(versions_requests(&mut rx), 1);
+    }
+
+    #[test]
+    fn test_v_without_versions_loads_then_filters() {
+        let (mut app, mut rx) = browsing("simple", false);
+        assert!(matches!(
+            app.toggle_versions_filter(),
+            VersionsToggle::Loading
+        ));
+        assert!(app.model.ui.versions_filter.as_ref().unwrap().loading);
+        assert!(unfiltered(&app));
+
+        let (_, generation) = sent_versions(&mut rx).unwrap();
+        reply(&mut app, generation, Ok(tree_versions()));
+        assert!(!app.model.ui.versions_filter.as_ref().unwrap().loading);
+        assert_eq!(rows(&app, 0), ROWS);
+        assert!(app.model.ui.toast.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_v_loading_reply_empty_turns_off_with_toast() {
+        let (mut app, mut rx) = browsing("simple", false);
+        press(&mut app, KeyCode::Char('v')).await;
+        let (_, generation) = sent_versions(&mut rx).unwrap();
+        reply(&mut app, generation, Ok(HashMap::new()));
+        assert!(app.model.ui.versions_filter.is_none());
+        assert!(unfiltered(&app));
+        assert_eq!(
+            toast(&app),
+            Some(("No saved versions in Notes".to_string(), ToastKind::Info))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v_with_held_empty_versions_says_none_at_once() {
+        let (mut app, mut rx) = browsing_holding(HashMap::new());
+        press(&mut app, KeyCode::Char('v')).await;
+        assert!(app.model.ui.versions_filter.is_none());
+        assert!(unfiltered(&app));
+        assert_eq!(
+            toast(&app),
+            Some(("No saved versions in Notes".to_string(), ToastKind::Info))
+        );
+        assert_eq!(versions_requests(&mut rx), 1);
+    }
+
+    #[tokio::test]
+    async fn test_v_loading_reply_error_turns_off_with_toast() {
+        let (mut app, mut rx) = browsing("simple", false);
+        press(&mut app, KeyCode::Char('v')).await;
+        let (_, generation) = sent_versions(&mut rx).unwrap();
+        reply(
+            &mut app,
+            generation,
+            Err(VersionsError::Failed("500 - boom".to_string())),
+        );
+        assert!(app.model.ui.versions_filter.is_none());
+        assert!(unfiltered(&app));
+        assert_eq!(
+            toast(&app),
+            Some((
+                "Failed to list versions: 500 - boom".to_string(),
+                ToastKind::Error
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v_off_external_paused_warn_without_request() {
+        for (kind, paused, message) in [
+            (
+                "",
+                false,
+                "Versioning is off for Notes. Turn it on with v in the folder list",
+            ),
+            (
+                "external",
+                false,
+                "Notes uses external versioning, which Syncthing can't list",
+            ),
+            (
+                "simple",
+                true,
+                "Notes is paused, so Syncthing can't list its versions",
+            ),
+        ] {
+            let (mut app, mut rx) = browsing(kind, paused);
+            press(&mut app, KeyCode::Char('v')).await;
+            assert_eq!(
+                toast(&app),
+                Some((message.to_string(), ToastKind::Warning)),
+                "{kind:?} paused={paused}"
+            );
+            assert_eq!(versions_requests(&mut rx), 0);
+            assert!(app.model.ui.versions_filter.is_none());
+            assert!(unfiltered(&app));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_v_reply_no_versioner_or_paused_warns() {
+        for (error, message) in [
+            (
+                VersionsError::NoVersioner,
+                "Versioning is off for Notes. Turn it on with v in the folder list",
+            ),
+            (
+                VersionsError::Paused,
+                "Notes is paused, so Syncthing can't list its versions",
+            ),
+        ] {
+            let (mut app, mut rx) = browsing("simple", false);
+            press(&mut app, KeyCode::Char('v')).await;
+            let (_, generation) = sent_versions(&mut rx).unwrap();
+            reply(&mut app, generation, Err(error));
+            assert!(app.model.ui.versions_filter.is_none());
+            assert_eq!(toast(&app), Some((message.to_string(), ToastKind::Warning)));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_second_v_turns_off() {
+        let (mut app, _rx) = browsing_held();
+        press(&mut app, KeyCode::Char('v')).await;
+        app.model.navigation.breadcrumb_trail[0].selected_index = Some(2);
+        assert_eq!(selected(&app, 0).as_deref(), Some("a.txt"));
+
+        press(&mut app, KeyCode::Char('v')).await;
+        assert!(app.model.ui.versions_filter.is_none());
+        assert!(unfiltered(&app));
+        assert_eq!(selected(&app, 0).as_deref(), Some("a.txt"));
+        assert!(app.model.ui.toast.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_second_v_while_loading_cancels() {
+        let (mut app, mut rx) = browsing("simple", false);
+        press(&mut app, KeyCode::Char('v')).await;
+        press(&mut app, KeyCode::Char('v')).await;
+        assert!(app.model.ui.versions_filter.is_none());
+
+        let (_, generation) = sent_versions(&mut rx).unwrap();
+        reply(&mut app, generation, Ok(tree_versions()));
+        assert!(app.model.ui.versions_filter.is_none());
+        assert!(unfiltered(&app));
+        assert!(app.model.ui.toast.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_v_clears_search_with_toast() {
+        let (mut app, _rx) = browsing_held();
+        app.model.ui.search_query = "a*".to_string();
+        app.model.ui.search_origin_level = Some(1);
+        app.model.navigation.breadcrumb_trail[0].filtered_items = Some(vec![file_item("a.txt")]);
+
+        press(&mut app, KeyCode::Char('v')).await;
+        assert!(app.model.ui.search_query.is_empty());
+        assert_eq!(
+            toast(&app),
+            Some((
+                "Search cleared - versions filter active".to_string(),
+                ToastKind::Info
+            ))
+        );
+        assert_eq!(rows(&app, 0), ROWS);
+    }
+
+    #[tokio::test]
+    async fn test_v_clears_out_of_sync_filter_with_toast() {
+        let (mut app, _rx) = browsing_held();
+        app.model.ui.out_of_sync_filter = Some(crate::model::types::OutOfSyncFilterState {
+            origin_level: 1,
+            last_refresh: std::time::SystemTime::now(),
+            pending_selection: None,
+        });
+        app.model.navigation.breadcrumb_trail[0].filtered_items = Some(vec![file_item("b.txt")]);
+
+        press(&mut app, KeyCode::Char('v')).await;
+        assert!(app.model.ui.out_of_sync_filter.is_none());
+        assert_eq!(
+            toast(&app),
+            Some((
+                "Filter cleared - versions filter active".to_string(),
+                ToastKind::Info
+            ))
+        );
+        assert_eq!(rows(&app, 0), ROWS);
+    }
+
+    #[tokio::test]
+    async fn test_search_clears_versions_filter_with_toast() {
+        let (mut app, _rx) = browsing_held();
+        press(&mut app, KeyCode::Char('v')).await;
+        press_with(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+        assert!(app.model.ui.search_mode);
+        assert!(app.model.ui.versions_filter.is_none());
+        assert!(unfiltered(&app));
+        assert_eq!(
+            toast(&app),
+            Some((
+                "Versions filter cleared - search active".to_string(),
+                ToastKind::Info
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_f_clears_versions_filter_with_toast() {
+        let (mut app, _rx) = browsing_held();
+        // A cached need row, so `f` turns its filter on without a toast of its own
+        let mut status = crate::test_support::folder_status("idle");
+        status.need_total_items = 1;
+        app.model
+            .syncthing
+            .folder_statuses
+            .insert("f1".to_string(), status);
+        app.cache
+            .cache_needed_files("f1", &crate::test_support::need_page(&[], &["b.txt"]), 0)
+            .unwrap();
+
+        press(&mut app, KeyCode::Char('v')).await;
+        press(&mut app, KeyCode::Char('f')).await;
+        assert!(app.model.ui.versions_filter.is_none());
+        assert!(app.model.ui.out_of_sync_filter.is_some());
+        assert!(
+            app.model.navigation.breadcrumb_trail[0]
+                .deleted_rows
+                .is_empty()
+        );
+        assert_eq!(
+            toast(&app),
+            Some((
+                "Versions filter cleared - filter active".to_string(),
+                ToastKind::Info
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_filter_applies_to_new_level_on_enter() {
+        let (mut app, _rx) = browsing_held();
+        app.cache
+            .save_browse_items(
+                "f1",
+                Some("docs/"),
+                &[file_item("c.txt"), file_item("d.txt")],
+                0,
+            )
+            .unwrap();
+        press(&mut app, KeyCode::Char('v')).await;
+        app.model.navigation.breadcrumb_trail[0].selected_index = Some(0);
+        assert_eq!(selected(&app, 0).as_deref(), Some("docs"));
+
+        app.enter_directory().await.unwrap();
+        assert_eq!(app.model.navigation.focus_level, 2);
+        assert_eq!(rows(&app, 1), ["c.txt"]);
+    }
+
+    #[tokio::test]
+    async fn test_filter_survives_sort_change() {
+        let (mut app, _rx) = browsing_held();
+        press(&mut app, KeyCode::Char('v')).await;
+        app.model.navigation.breadcrumb_trail[0].selected_index = Some(3);
+        assert_eq!(selected(&app, 0).as_deref(), Some("gone.txt"));
+
+        press(&mut app, KeyCode::Char('S')).await;
+        assert_eq!(rows(&app, 0), ["old", "docs", "gone.txt", "a.txt"]);
+        assert_eq!(selected(&app, 0).as_deref(), Some("gone.txt"));
+
+        press(&mut app, KeyCode::Char('s')).await;
+        assert!(app.model.ui.versions_filter.is_some());
+        let mut shown = rows(&app, 0);
+        shown.sort();
+        assert_eq!(shown, ["a.txt", "docs", "gone.txt", "old"]);
+        assert_eq!(selected(&app, 0).as_deref(), Some("gone.txt"));
+    }
+
+    #[tokio::test]
+    async fn test_empty_level_has_no_selection_and_keys_do_not_panic() {
+        let (mut app, _rx) = browsing_held();
+        push_level(&mut app, "empty/", vec![file_item("z.txt")]);
+        press(&mut app, KeyCode::Char('v')).await;
+        let level = &app.model.navigation.breadcrumb_trail[1];
+        assert!(level.display_items().is_empty());
+        assert_eq!(level.selected_index, None);
+
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('c'),
+            KeyCode::Char('d'),
+            KeyCode::Char('['),
+        ] {
+            press(&mut app, code).await;
+        }
+        assert!(app.model.ui.confirm_action.is_none());
+        assert!(app.model.ui.file_info_popup.is_none());
+        assert_eq!(app.model.navigation.focus_level, 2);
+
+        press(&mut app, KeyCode::Char('v')).await;
+        assert!(app.model.ui.versions_filter.is_none());
+        assert_eq!(selected(&app, 1).as_deref(), Some("z.txt"));
+    }
+
+    #[tokio::test]
+    async fn test_off_inside_deleted_dir_backs_out() {
+        let (mut app, _rx) = browsing_held();
+        press(&mut app, KeyCode::Char('v')).await;
+        // Open the deleted directory `old`, which Syncthing lists as empty
+        app.model.navigation.breadcrumb_trail[0].selected_index = Some(1);
+        push_level(&mut app, "old/", vec![]);
+        app.apply_versions_filter();
+        assert_eq!(rows(&app, 1), ["x.txt"]);
+
+        press(&mut app, KeyCode::Char('v')).await;
+        assert!(app.model.ui.versions_filter.is_none());
+        assert_eq!(app.model.navigation.focus_level, 1);
+        assert_eq!(app.model.navigation.breadcrumb_trail.len(), 1);
+        assert!(unfiltered(&app));
+    }
+
+    #[tokio::test]
+    async fn test_back_to_folder_list_clears_versions_filter() {
+        let (mut app, _rx) = browsing_held();
+        press(&mut app, KeyCode::Char('v')).await;
+        press(&mut app, KeyCode::Left).await;
+        assert_eq!(app.model.navigation.focus_level, 0);
+        assert!(app.model.ui.versions_filter.is_none());
+        assert!(unfiltered(&app));
+    }
+
+    #[tokio::test]
+    async fn test_config_turning_versioning_off_clears_filter() {
+        for held in [true, false] {
+            let (mut app, _rx) = if held {
+                browsing_held()
+            } else {
+                browsing("simple", false)
+            };
+            app.toggle_versions_filter();
+            if held {
+                app.model.navigation.breadcrumb_trail[0].selected_index = Some(2);
+            }
+            app.apply_folder_config(vec![notes("", false)]).await;
+            assert!(app.model.ui.versions_filter.is_none(), "held={held}");
+            assert!(unfiltered(&app), "held={held}");
+            assert_eq!(app.model.navigation.focus_level, 1);
+            if held {
+                assert_eq!(selected(&app, 0).as_deref(), Some("a.txt"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_config_leaving_folder_clears_filter() {
+        let (mut app, _rx) = browsing_held();
+        app.toggle_versions_filter();
+        app.apply_folder_config(vec![notes("simple", true)]).await;
+        assert_eq!(app.model.navigation.focus_level, 0);
+        assert!(app.model.ui.versions_filter.is_none());
+    }
+
+    #[test]
+    fn test_stale_filter_for_another_folder_does_not_block_v() {
+        let (mut app, _rx) = browsing_held();
+        app.model.ui.versions_filter = Some(crate::model::types::VersionsFilterState {
+            folder_id: "other".to_string(),
+            loading: false,
+        });
+        assert!(matches!(app.toggle_versions_filter(), VersionsToggle::On));
+        assert_eq!(
+            app.model.ui.versions_filter.as_ref().unwrap().folder_id,
+            "f1"
+        );
+        assert_eq!(rows(&app, 0), ROWS);
+    }
+
+    #[test]
+    fn test_refetch_reply_refilters() {
+        let (mut app, mut rx) = browsing_held();
+        app.toggle_versions_filter();
+        let (_, generation) = sent_versions(&mut rx).unwrap();
+        let mut versions = tree_versions();
+        versions.insert("b.txt".to_string(), vec![version("2026-01-03T10:00:00Z")]);
+        reply(&mut app, generation, Ok(versions));
+        assert_eq!(rows(&app, 0), ["docs", "old", "a.txt", "b.txt", "gone.txt"]);
+    }
+
+    #[test]
+    fn test_browse_reply_refilters_current_level() {
+        let (mut app, _rx) = browsing_held();
+        app.toggle_versions_filter();
+        // gone.txt is back on disk
+        handle_api_response(
+            &mut app,
+            ApiResponse::BrowseResult {
+                folder_id: "f1".to_string(),
+                prefix: None,
+                items: Ok(vec![
+                    file_item("a.txt"),
+                    file_item("gone.txt"),
+                    dir_item("docs"),
+                ]),
+                requested_at: Instant::now(),
+            },
+        );
+        assert_eq!(rows(&app, 0), ROWS);
+        assert_eq!(
+            app.model.navigation.breadcrumb_trail[0].deleted_rows,
+            paths(&["old"])
+        );
+    }
+
+    // ========================================
+    // PREVIEW
+    // ========================================
+
+    use crate::model::FileInfoPopupState;
+    use std::path::PathBuf;
+
+    /// Versions of `notes.md`, newest first, and the names Simple versioning stores them under
+    const NEWER: &str = "2026-11-27T14:30:05+01:00";
+    const OLDER: &str = "2026-11-20T09:00:00+01:00";
+    const NEWER_FILE: &str = "notes~20261127-143005.md";
+    const OLDER_FILE: &str = "notes~20261120-090000.md";
+
+    /// Folder `docs` with Simple versioning at a fresh temp dir holding `notes.md` and
+    /// `other.md`, browsed at its root, with `stored` written under `.stversions`. Versions are
+    /// held for `notes.md` (NEWER, OLDER) and for `other.md`, `gone.md` and `photo.png`
+    /// (NEWER); neither `gone.md` nor `photo.png` is written to the folder.
+    fn versioned_folder(
+        tag: &str,
+        stored: &[(&str, &[u8])],
+    ) -> (App, UnboundedReceiver<ApiRequest>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("stui-versions-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".stversions")).unwrap();
+        std::fs::write(dir.join("notes.md"), "current\n").unwrap();
+        std::fs::write(dir.join("other.md"), "other\n").unwrap();
+        for (name, bytes) in stored {
+            std::fs::write(dir.join(".stversions").join(name), bytes).unwrap();
+        }
+        let (mut app, rx) = setup();
+        app.model.set_folders(vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "docs", "label": "Docs", "path": dir.display().to_string(),
+                "paused": false, "type": "sendreceive", "versioning": {"type": "simple"}
+            }))
+            .unwrap(),
+        ]);
+        view_folder_root(
+            &mut app,
+            "docs",
+            vec![file_item("notes.md"), file_item("other.md")],
+        );
+        let held = HashMap::from([
+            ("notes.md".to_string(), vec![version(NEWER), version(OLDER)]),
+            ("other.md".to_string(), vec![version(NEWER)]),
+            ("gone.md".to_string(), vec![version(NEWER)]),
+            ("photo.png".to_string(), vec![version(NEWER)]),
+        ]);
+        app.model.syncthing.versions.insert(
+            "docs".to_string(),
+            crate::model::syncthing::FolderVersions {
+                by_path: Some(held),
+                ..Default::default()
+            },
+        );
+        (app, rx, dir)
+    }
+
+    async fn preview(app: &mut App, name: &str) {
+        app.fetch_file_info_and_content("docs".to_string(), name.to_string(), file_item(name))
+            .await;
+    }
+
+    fn popup(app: &App) -> &FileInfoPopupState {
+        app.model.ui.file_info_popup.as_ref().expect("preview open")
+    }
+
+    /// The preview's selected entry: `None` is Current
+    fn entry(app: &App) -> Option<usize> {
+        popup(app).versions.as_ref().expect("versions").selected
+    }
+
+    fn content(app: &App) -> Result<&str, &str> {
+        popup(app).file_content.as_deref().map_err(String::as_str)
+    }
+
+    #[tokio::test]
+    async fn test_preview_lists_versions_on_current() {
+        let (mut app, _rx, dir) = versioned_folder("current", &[]);
+        preview(&mut app, "notes.md").await;
+        let versions = popup(&app).versions.as_ref().expect("versions");
+        assert_eq!(versions.selected, None);
+        assert!(versions.has_current);
+        assert!(!versions.trash_can);
+        let times: Vec<&str> = versions
+            .entries
+            .iter()
+            .map(|v| v.version_time.as_str())
+            .collect();
+        assert_eq!(times, [NEWER, OLDER]);
+        assert_eq!(
+            versions.location.host,
+            Some(format!("{}/.stversions", dir.display()))
+        );
+        assert_eq!(content(&app), Ok("current\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_preview_without_versions_has_none() {
+        let (mut app, _rx, dir) = versioned_folder("none", &[]);
+        std::fs::write(dir.join("plain.md"), "plain\n").unwrap();
+        preview(&mut app, "plain.md").await;
+        assert!(popup(&app).versions.is_none());
+
+        app.model.syncthing.versions.clear();
+        preview(&mut app, "notes.md").await;
+        assert!(popup(&app).versions.is_none());
+        assert_eq!(content(&app), Ok("current\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_bracket_right_shows_newest_version() {
+        let (mut app, _rx, dir) = versioned_folder(
+            "right",
+            &[(NEWER_FILE, b"newest\n"), (OLDER_FILE, b"older\n")],
+        );
+        preview(&mut app, "notes.md").await;
+        let shown = app.model.ui.file_info_popup.as_mut().unwrap();
+        shown.scroll_offset = 7;
+        shown.raw_view = true;
+        shown.rendered_rows = Some(crate::model::types::RenderedRows {
+            width: 40,
+            raw_view: true,
+            rows: std::sync::Arc::new(vec![]),
+        });
+
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(entry(&app), Some(0));
+        assert_eq!(content(&app), Ok("newest\n"));
+        let shown = popup(&app);
+        assert!(shown.rendered_rows.is_none());
+        assert_eq!(shown.scroll_offset, 0);
+        assert!(!shown.raw_view);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_brackets_walk_the_list_and_wrap() {
+        let (mut app, _rx, dir) = versioned_folder(
+            "wrap",
+            &[(NEWER_FILE, b"newest\n"), (OLDER_FILE, b"older\n")],
+        );
+        preview(&mut app, "notes.md").await;
+        assert_eq!(entry(&app), None);
+
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(entry(&app), Some(0));
+        assert_eq!(content(&app), Ok("newest\n"));
+        press(&mut app, KeyCode::Char('[')).await;
+        assert_eq!(entry(&app), None);
+        assert_eq!(content(&app), Ok("current\n"));
+
+        // `[` from Current wraps to the oldest version
+        press(&mut app, KeyCode::Char('[')).await;
+        assert_eq!(entry(&app), Some(1));
+        assert_eq!(content(&app), Ok("older\n"));
+
+        // `]` from the oldest wraps to Current
+        assert!(app.step_preview_version(true).await);
+        assert_eq!(entry(&app), None);
+        assert_eq!(content(&app), Ok("current\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_brackets_wrap_without_current() {
+        let (mut app, _rx, dir) = versioned_folder(
+            "wrapdeleted",
+            &[
+                ("gone~20261127-143005.md", b"newest\n"),
+                ("gone~20261126-143005.md", b"older\n"),
+            ],
+        );
+        app.model.navigation.breadcrumb_trail[0]
+            .deleted_rows
+            .insert("gone.md".to_string());
+        app.model
+            .syncthing
+            .versions
+            .get_mut("docs")
+            .unwrap()
+            .by_path = Some(HashMap::from([(
+            "gone.md".to_string(),
+            vec![version(NEWER), version(OLDER)],
+        )]));
+        preview(&mut app, "gone.md").await;
+        assert_eq!(entry(&app), Some(0));
+
+        // `[` from the newest wraps to the oldest
+        assert!(app.step_preview_version(false).await);
+        assert_eq!(entry(&app), Some(1));
+        // `]` from the oldest wraps to the newest
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(entry(&app), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_version_falls_back_to_old_style_and_untagged() {
+        let (mut app, _rx, dir) = versioned_folder(
+            "fallback",
+            &[
+                ("notes.md~20261127-143005", b"old style\n"),
+                ("notes.md", b"untagged\n"),
+            ],
+        );
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(content(&app), Ok("old style\n"));
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(content(&app), Ok("untagged\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_missing_version_file_message_and_refetch() {
+        let (mut app, mut rx, dir) = versioned_folder("missing", &[]);
+        preview(&mut app, "notes.md").await;
+        assert_eq!(versions_requests(&mut rx), 0);
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(entry(&app), Some(0));
+        assert_eq!(content(&app), Err("This version is no longer on disk"));
+        assert!(!popup(&app).is_image);
+        assert_eq!(versions_requests(&mut rx), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_unmapped_location_message() {
+        let (mut app, _rx, dir) = versioned_folder("unmapped", &[(NEWER_FILE, b"newest\n")]);
+        app.path_map = HashMap::from([("/elsewhere".to_string(), "/home/u/sync".to_string())]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(
+            content(&app),
+            Err(format!(
+                "Versions are stored in {}/.stversions, which isn't mapped to this machine. \
+                 Add it to path_map to preview them.",
+                dir.display()
+            )
+            .as_str())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_deleted_file_opens_on_newest_version() {
+        let (mut app, _rx, dir) =
+            versioned_folder("deleted", &[("gone~20261127-143005.md", b"gone\n")]);
+        app.model.navigation.breadcrumb_trail[0]
+            .deleted_rows
+            .insert("gone.md".to_string());
+        preview(&mut app, "gone.md").await;
+        let versions = popup(&app).versions.as_ref().expect("versions");
+        assert!(!versions.has_current);
+        assert_eq!(versions.selected, Some(0));
+        assert_eq!(content(&app), Ok("gone\n"));
+        assert!(!popup(&app).exists_on_disk);
+
+        assert!(!app.step_preview_version(false).await);
+        assert!(!app.step_preview_version(true).await);
+        press(&mut app, KeyCode::Char('[')).await;
+        assert_eq!(entry(&app), Some(0));
+        assert_eq!(content(&app), Ok("gone\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_deleted_file_preview_requests_no_file_info() {
+        let (mut app, _rx, dir) = versioned_folder("noinfo", &[]);
+        let (url, mut lines) = crate::test_http::spawn_stub("404 Not Found", "").await;
+        app.client = crate::SyncthingClient::new(url, "k".to_string());
+        app.model.navigation.breadcrumb_trail[0]
+            .deleted_rows
+            .insert("gone.md".to_string());
+
+        preview(&mut app, "gone.md").await;
+        assert!(lines.try_recv().is_err());
+
+        preview(&mut app, "notes.md").await;
+        assert!(lines.try_recv().is_ok_and(|l| l.contains("/rest/db/file")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_o_on_version_warns() {
+        let (mut app, _rx, dir) = versioned_folder("open", &[(NEWER_FILE, b"newest\n")]);
+        app.open_env.ssh = true;
+        app.editor_command = Some("nvim".to_string());
+        preview(&mut app, "notes.md").await;
+
+        press(&mut app, KeyCode::Char(']')).await;
+        press(&mut app, KeyCode::Char('o')).await;
+        assert!(app.model.ui.terminal_requests.is_empty());
+        assert_eq!(
+            toast(&app),
+            Some((
+                "o opens the current file. Select Current with [".to_string(),
+                ToastKind::Warning
+            ))
+        );
+
+        press(&mut app, KeyCode::Char('[')).await;
+        press(&mut app, KeyCode::Char('o')).await;
+        assert_eq!(
+            app.model.ui.terminal_requests,
+            vec![crate::model::TerminalRequest::RunInTerminal {
+                program: "nvim".to_string(),
+                args: vec![dir.join("notes.md").display().to_string()],
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_o_on_deleted_file_warns() {
+        let (mut app, _rx, dir) =
+            versioned_folder("opengone", &[("gone~20261127-143005.md", b"gone\n")]);
+        app.open_env.ssh = true;
+        app.editor_command = Some("nvim".to_string());
+        app.model.navigation.breadcrumb_trail[0]
+            .deleted_rows
+            .insert("gone.md".to_string());
+        preview(&mut app, "gone.md").await;
+
+        press(&mut app, KeyCode::Char('o')).await;
+        assert!(app.model.ui.terminal_requests.is_empty());
+        assert_eq!(
+            toast(&app),
+            Some(("gone.md was deleted".to_string(), ToastKind::Warning))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_shift_down_opens_next_file_on_current() {
+        let (mut app, _rx, dir) = versioned_folder("next", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(entry(&app), Some(0));
+
+        press_with(&mut app, KeyCode::Down, KeyModifiers::SHIFT).await;
+        assert_eq!(popup(&app).file_path, "other.md");
+        assert_eq!(entry(&app), None);
+        assert_eq!(content(&app), Ok("other\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn png_1x1() -> Vec<u8> {
+        let mut png = Vec::new();
+        image::RgbImage::from_pixel(1, 1, image::Rgb([200, 30, 30]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    async fn next_image(app: &mut App) -> (String, crate::ImagePreviewState) {
+        tokio::time::timeout(Duration::from_secs(10), app.image_update_rx.recv())
+            .await
+            .expect("image loaded")
+            .expect("image channel open")
+    }
+
+    #[tokio::test]
+    async fn test_image_version_uses_its_own_key() {
+        let png = png_1x1();
+        let (mut app, _rx, dir) = versioned_folder("image", &[("photo~20261127-143005.png", &png)]);
+        std::fs::write(dir.join("photo.png"), &png).unwrap();
+        app.image_picker = Some(ratatui_image::picker::Picker::halfblocks());
+
+        preview(&mut app, "photo.png").await;
+        assert_eq!(popup(&app).image_key(), "photo.png");
+        let (key, _) = next_image(&mut app).await;
+        assert_eq!(key, "photo.png");
+
+        press(&mut app, KeyCode::Char(']')).await;
+        let version_key = format!("photo.png~{NEWER}");
+        assert_eq!(popup(&app).image_key(), version_key);
+        assert!(popup(&app).is_image);
+        let (key, state) = next_image(&mut app).await;
+        assert_eq!(key, version_key);
+        assert!(matches!(state, crate::ImagePreviewState::Ready { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ========================================
+    // DELETED ROWS
+    // ========================================
+
+    /// `versioned_folder` with the versions filter on: `gone.md` is a deleted file and `old` a
+    /// deleted directory (it holds `old/x.md`), both stored under `.stversions`
+    fn with_deleted_rows(tag: &str) -> (App, UnboundedReceiver<ApiRequest>, PathBuf) {
+        let (mut app, mut rx, dir) =
+            versioned_folder(tag, &[("gone~20261127-143005.md", b"gone\n")]);
+        app.model
+            .syncthing
+            .versions
+            .get_mut("docs")
+            .unwrap()
+            .by_path
+            .as_mut()
+            .unwrap()
+            .insert("old/x.md".to_string(), vec![version(NEWER)]);
+        assert!(matches!(app.toggle_versions_filter(), VersionsToggle::On));
+        while rx.try_recv().is_ok() {}
+        (app, rx, dir)
+    }
+
+    fn select_row(app: &mut App, name: &str) {
+        let level = &mut app.model.navigation.breadcrumb_trail[0];
+        level.selected_index = level.display_items().iter().position(|i| i.name == name);
+        assert!(level.selected_index.is_some(), "no row {name}");
+    }
+
+    #[tokio::test]
+    async fn test_selected_deleted_row() {
+        let (mut app, _rx, dir) = with_deleted_rows("selrow");
+        select_row(&mut app, "gone.md");
+        assert_eq!(
+            app.selected_deleted_row(),
+            Some(("gone.md".to_string(), false))
+        );
+        select_row(&mut app, "old");
+        assert_eq!(app.selected_deleted_row(), Some(("old".to_string(), true)));
+        select_row(&mut app, "notes.md");
+        assert_eq!(app.selected_deleted_row(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_blocked_keys_warn_on_deleted_file() {
+        let (mut app, mut rx, dir) = with_deleted_rows("blockfile");
+        select_row(&mut app, "gone.md");
+        for key in ['d', 'i', 'I', 'o', 'u'] {
+            app.model.ui.toast = None;
+            press(&mut app, KeyCode::Char(key)).await;
+            assert_eq!(
+                toast(&app),
+                Some((
+                    "gone.md was deleted. Enter shows its versions".to_string(),
+                    ToastKind::Warning
+                )),
+                "key {key}"
+            );
+            assert!(app.model.ui.confirm_action.is_none(), "key {key}");
+            assert!(rx.try_recv().is_err(), "key {key}");
+            assert!(app.model.ui.terminal_requests.is_empty(), "key {key}");
+        }
+        assert!(dir.join("notes.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_blocked_keys_warn_on_deleted_dir() {
+        let (mut app, mut rx, dir) = with_deleted_rows("blockdir");
+        select_row(&mut app, "old");
+        for key in ['d', 'i', 'I', 'o', 'u'] {
+            app.model.ui.toast = None;
+            press(&mut app, KeyCode::Char(key)).await;
+            assert_eq!(
+                toast(&app),
+                Some(("old was deleted".to_string(), ToastKind::Warning)),
+                "key {key}"
+            );
+            assert!(app.model.ui.confirm_action.is_none(), "key {key}");
+            assert!(rx.try_recv().is_err(), "key {key}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_c_copies_newest_version_path() {
+        let (mut app, _rx, dir) = with_deleted_rows("copyfile");
+        select_row(&mut app, "gone.md");
+        press(&mut app, KeyCode::Char('c')).await;
+        let expected = format!("{}/.stversions/gone~20261127-143005.md", dir.display());
+        assert_eq!(
+            app.model.ui.terminal_requests,
+            vec![crate::model::TerminalRequest::Copy(expected)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_c_on_deleted_dir_copies_its_versions_path() {
+        let (mut app, _rx, dir) = with_deleted_rows("copydir");
+        select_row(&mut app, "old");
+        press(&mut app, KeyCode::Char('c')).await;
+        assert_eq!(
+            app.model.ui.terminal_requests,
+            vec![crate::model::TerminalRequest::Copy(format!(
+                "{}/.stversions/old",
+                dir.display()
+            ))]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_c_unmapped_warns() {
+        let (mut app, _rx, dir) = with_deleted_rows("copyunmapped");
+        app.path_map = HashMap::from([("/elsewhere".to_string(), "/mnt".to_string())]);
+        assert_eq!(app.deleted_row_host_path(), None);
+        select_row(&mut app, "gone.md");
+        press(&mut app, KeyCode::Char('c')).await;
+        assert!(app.model.ui.terminal_requests.is_empty());
+        assert_eq!(
+            toast(&app),
+            Some((
+                "Versions aren't mapped to this machine (path_map)".to_string(),
+                ToastKind::Warning
+            ))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_c_on_live_row_copies_its_path() {
+        let (mut app, _rx, dir) = with_deleted_rows("copylive");
+        select_row(&mut app, "notes.md");
+        press(&mut app, KeyCode::Char('c')).await;
+        assert_eq!(
+            app.model.ui.terminal_requests,
+            vec![crate::model::TerminalRequest::Copy(
+                "/data/docs/notes.md".to_string()
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_enter_and_question_mark_on_deleted_file_preview_newest_version() {
+        for key in [KeyCode::Enter, KeyCode::Char('?')] {
+            let (mut app, _rx, dir) = with_deleted_rows("enterfile");
+            select_row(&mut app, "gone.md");
+            press(&mut app, key).await;
+            let versions = popup(&app).versions.as_ref().expect("versions");
+            assert!(!versions.has_current);
+            assert_eq!(versions.selected, Some(0));
+            assert_eq!(content(&app), Ok("gone\n"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_question_mark_on_deleted_dir_warns_without_preview() {
+        let (mut app, mut rx, dir) = with_deleted_rows("qdir");
+        select_row(&mut app, "old");
+        press(&mut app, KeyCode::Char('?')).await;
+        assert!(app.model.ui.file_info_popup.is_none());
+        assert_eq!(
+            toast(&app),
+            Some(("old was deleted".to_string(), ToastKind::Warning))
+        );
+        assert!(rx.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_enter_on_deleted_dir_opens_it_with_filter_rows() {
+        let url = crate::test_http::spawn_json_stub("[]").await;
+        let (mut app, _rx) = crate::test_support::create_test_app_at(&url);
+        app.model.set_folders(vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "docs", "label": "Docs", "path": "/data/docs",
+                "paused": false, "type": "sendreceive", "versioning": {"type": "simple"}
+            }))
+            .unwrap(),
+        ]);
+        view_folder_root(&mut app, "docs", vec![file_item("notes.md")]);
+        app.model.syncthing.connection_state = ConnectionState::Connected;
+        app.model.syncthing.versions.insert(
+            "docs".to_string(),
+            crate::model::syncthing::FolderVersions {
+                by_path: Some(HashMap::from([
+                    ("old/x.md".to_string(), vec![version(NEWER)]),
+                    ("old/sub/y.md".to_string(), vec![version(NEWER)]),
+                ])),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(app.toggle_versions_filter(), VersionsToggle::On));
+        select_row(&mut app, "old");
+
+        press(&mut app, KeyCode::Enter).await;
+        assert_eq!(app.model.navigation.focus_level, 2);
+        let level = &app.model.navigation.breadcrumb_trail[1];
+        assert_eq!(level.prefix.as_deref(), Some("old/"));
+        let names: Vec<_> = level
+            .display_items()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        assert_eq!(names, vec!["sub", "x.md"]);
+        assert!(level.deleted_rows.contains("x.md") && level.deleted_rows.contains("sub"));
+    }
+
+    // ========================================
+    // FILTER ROWS ON PARENT REPLIES, RECONNECT, LIVE DELETE
+    // ========================================
+
+    #[tokio::test]
+    async fn test_parent_level_browse_reply_refreshes_filter_rows() {
+        let (mut app, _rx) = browsing_held();
+        press(&mut app, KeyCode::Char('v')).await;
+        assert!(
+            app.model.navigation.breadcrumb_trail[0]
+                .deleted_rows
+                .contains("gone.txt")
+        );
+        push_level(&mut app, "docs/", vec![file_item("c.txt")]);
+        app.apply_versions_filter();
+
+        handle_api_response(
+            &mut app,
+            ApiResponse::BrowseResult {
+                folder_id: "f1".to_string(),
+                prefix: None,
+                items: Ok(vec![
+                    file_item("a.txt"),
+                    file_item("b.txt"),
+                    dir_item("docs"),
+                    file_item("gone.txt"),
+                ]),
+                requested_at: Instant::now() + Duration::from_secs(1),
+            },
+        );
+
+        let root = &app.model.navigation.breadcrumb_trail[0];
+        assert!(!root.deleted_rows.contains("gone.txt"));
+        assert!(root.deleted_rows.contains("old"));
+        assert!(rows(&app, 0).contains(&"gone.txt".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_refetches_held_versions() {
+        let (mut app, mut rx) = browsing_held();
+        app.model.syncthing.connection_state = ConnectionState::Connecting {
+            attempt: 1,
+            last_error: None,
+            next_retry_secs: 5,
+        };
+        app.poll_folder_versions(Instant::now());
+        assert_eq!(versions_requests(&mut rx), 0);
+
+        handle_api_response(
+            &mut app,
+            ApiResponse::FolderStatusResult {
+                folder_id: "f1".to_string(),
+                status: Ok(crate::test_support::folder_status("idle")),
+                requested_at: Instant::now(),
+            },
+        );
+        assert_eq!(
+            app.model.syncthing.connection_state,
+            ConnectionState::Connected
+        );
+        app.poll_folder_versions(Instant::now());
+        assert_eq!(versions_requests(&mut rx), 1);
+        app.poll_folder_versions(Instant::now());
+        assert_eq!(versions_requests(&mut rx), 0);
+    }
+
+    #[tokio::test]
+    async fn test_d_on_live_row_with_filter_on_asks_to_delete() {
+        let (mut app, _rx, dir) = with_deleted_rows("livedelete");
+        app.model.navigation.breadcrumb_trail[0].translated_base_path = dir.display().to_string();
+        select_row(&mut app, "notes.md");
+        press(&mut app, KeyCode::Char('d')).await;
+        assert!(matches!(
+            app.model.ui.confirm_action,
+            Some(crate::model::ConfirmAction::Delete { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ========================================
+    // LATE VERSIONS REPLY AND OPEN PREVIEW
+    // ========================================
+
+    fn store_reply(app: &mut App, folder: &str, versions: HashMap<String, Vec<FileVersion>>) {
+        let entry = app
+            .model
+            .syncthing
+            .versions
+            .entry(folder.to_string())
+            .or_default();
+        entry.generation = 9;
+        app.apply_folder_versions(folder, 9, Ok(versions));
+    }
+
+    #[tokio::test]
+    async fn test_late_reply_adds_versions_to_open_preview() {
+        let (mut app, _rx, dir) = versioned_folder("late", &[(NEWER_FILE, b"newest\n")]);
+        app.model
+            .syncthing
+            .versions
+            .get_mut("docs")
+            .unwrap()
+            .by_path = None;
+        preview(&mut app, "notes.md").await;
+        assert!(popup(&app).versions.is_none());
+
+        store_reply(
+            &mut app,
+            "docs",
+            HashMap::from([("notes.md".to_string(), vec![version(OLDER), version(NEWER)])]),
+        );
+        let versions = popup(&app).versions.as_ref().expect("versions appear");
+        assert_eq!(versions.selected, None);
+        assert!(versions.has_current);
+        let times: Vec<&str> = versions
+            .entries
+            .iter()
+            .map(|e| e.version_time.as_str())
+            .collect();
+        assert_eq!(times, [NEWER, OLDER]);
+        assert_eq!(content(&app), Ok("current\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_late_reply_leaves_a_shown_version_alone() {
+        let (mut app, _rx, dir) = versioned_folder(
+            "lateshown",
+            &[(NEWER_FILE, b"newest\n"), (OLDER_FILE, b"older\n")],
+        );
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(entry(&app), Some(0));
+        let before = popup(&app).versions.as_ref().map(|v| v.entries.len());
+        assert_eq!(before, Some(2));
+
+        store_reply(
+            &mut app,
+            "docs",
+            HashMap::from([("notes.md".to_string(), vec![version(NEWER)])]),
+        );
+        let after = popup(&app).versions.as_ref().expect("versions");
+        assert_eq!(Some(after.entries.len()), before);
+        assert_eq!(after.selected, Some(0));
+        assert_eq!(content(&app), Ok("newest\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_reply_for_another_folder_leaves_preview_alone() {
+        let (mut app, _rx, dir) = versioned_folder("lateother", &[(NEWER_FILE, b"newest\n")]);
+        app.model
+            .syncthing
+            .versions
+            .get_mut("docs")
+            .unwrap()
+            .by_path = None;
+        preview(&mut app, "notes.md").await;
+
+        store_reply(
+            &mut app,
+            "elsewhere",
+            HashMap::from([("notes.md".to_string(), vec![version(NEWER)])]),
+        );
+        assert!(popup(&app).versions.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

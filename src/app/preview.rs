@@ -5,6 +5,8 @@
 //! - Image preview with terminal graphics protocols
 //! - Binary file text extraction
 
+use crate::api::FileVersion;
+use crate::logic::versioning::VersionsLocation;
 use crate::{App, BrowseItem, Folder, ImageMetadata, ImagePreviewState, log_debug, logic, model};
 use anyhow::Result;
 use std::collections::HashMap;
@@ -54,176 +56,197 @@ impl App {
                     rendered_rows: None,
                     scroll_offset: 0,
                     raw_view: false,
+                    versions: None,
                 });
                 return;
             }
         };
 
-        // Check if file is an image
-        let is_image = Self::is_image_file(&file_path);
-
-        // Clear any old image state for this path to prevent rendering artifacts
-        self.image_state_map.remove(&file_path);
+        let versions = self.preview_versions(&folder, &file_path);
+        let has_current = versions.as_ref().is_none_or(|v| v.has_current);
 
         // Initialize popup state with loading message first
         self.model.ui.file_info_popup = Some(model::FileInfoPopupState {
             folder_id: folder_id.clone(),
             file_path: file_path.clone(),
-            browse_item: browse_item.clone(),
+            browse_item,
             file_details: None,
             file_content: Err("Loading...".to_string()),
             exists_on_disk: false,
             is_binary: false,
-            is_image,
+            is_image: Self::is_image_file(&file_path),
             art: None,
             archive: None,
             gzip: None,
             rendered_rows: None,
             scroll_offset: 0,
             raw_view: false,
+            versions,
         });
 
-        // 1. Fetch file details from API
-        let file_details = self.client.get_file_info(&folder_id, &file_path).await.ok();
-
-        // 2. If image, spawn background loading; otherwise read as text
-        let mut art: Option<logic::file::ArtStyle> = None;
-        let mut archive: Option<logic::archive::ArchiveListing> = None;
-        let mut gzip: Option<logic::gzip::GzipNote> = None;
-        let (file_content, exists_on_disk, is_binary, _image_state) = if is_image {
-            // Translate path for image loading
-            let container_path = format!("{}/{}", folder.path.trim_end_matches('/'), file_path);
-            let mut host_path = container_path.clone();
-            for (container_prefix, host_prefix) in &self.path_map {
-                if let Some(suffix) = container_path.strip_prefix(container_prefix) {
-                    host_path = format!("{}{}", host_prefix, suffix);
-                    break;
-                }
+        // A file that exists only as saved versions has no FileInfo
+        if has_current {
+            let file_details = self.client.get_file_info(&folder_id, &file_path).await.ok();
+            if let Some(popup) = self.model.ui.file_info_popup.as_mut() {
+                popup.file_details = file_details;
             }
+        }
 
-            let host_path_buf = std::path::PathBuf::from(&host_path);
-            let exists = tokio::fs::metadata(&host_path_buf).await.is_ok();
+        self.load_preview_entry().await;
+    }
 
-            if exists && let Some(picker) = self.image_picker.as_ref() {
-                // Spawn background task to load image
-                let picker = picker.clone();
-                let image_tx = self.image_update_tx.clone();
-                let image_file_path = file_path.clone();
+    /// Reads the preview's selected entry, the current file or a saved version, into the
+    /// popup and shows it from the top. Reading a version leaves `exists_on_disk` alone.
+    pub(crate) async fn load_preview_entry(&mut self) {
+        let Some(popup) = self.model.ui.file_info_popup.as_ref() else {
+            return;
+        };
+        let Some(folder) = self.model.syncthing.get_folder(&popup.folder_id).cloned() else {
+            return;
+        };
+        let file_path = popup.file_path.clone();
+        let browse_item = popup.browse_item.clone();
+        let key = popup.image_key();
+        let version = popup.versions.as_ref().and_then(|v| {
+            v.selected_version()
+                .map(|version| (version.clone(), v.location.clone()))
+        });
 
-                tokio::spawn(async move {
-                    log_debug(&format!("Background: Loading image {}", image_file_path));
-                    match Self::load_image_preview(host_path_buf, picker).await {
-                        Ok((protocol, metadata)) => {
-                            log_debug(&format!(
-                                "Background: Image loaded successfully {}",
-                                image_file_path
-                            ));
-                            let _ = image_tx.send((
-                                image_file_path,
-                                ImagePreviewState::Ready {
-                                    protocol: Box::new(protocol),
-                                    metadata,
-                                },
-                            ));
-                        }
-                        Err(metadata) => {
-                            log_debug(&format!(
-                                "Background: Image load failed {}",
-                                image_file_path
-                            ));
-                            let _ = image_tx
-                                .send((image_file_path, ImagePreviewState::Failed { metadata }));
-                        }
-                    }
-                });
+        // Clear any old image state for this entry to prevent rendering artifacts
+        self.image_state_map.remove(&key);
 
-                // Return loading state immediately
-                (
-                    Ok("Loading image preview...".to_string()),
-                    true,
-                    true,
-                    Some(ImagePreviewState::Loading),
-                )
-            } else if !exists {
-                (
-                    Err("File not found on disk".to_string()),
-                    false,
-                    false,
-                    Some(ImagePreviewState::Failed {
-                        metadata: ImageMetadata {
-                            dimensions: None,
-                            format: Some("File not found".to_string()),
-                            file_size: 0,
-                        },
-                    }),
-                )
-            } else {
-                (
-                    Err("Image preview disabled".to_string()),
-                    true,
-                    true,
-                    Some(ImagePreviewState::Failed {
-                        metadata: ImageMetadata {
-                            dimensions: None,
-                            format: Some("Image preview disabled in config".to_string()),
-                            file_size: 0,
-                        },
-                    }),
-                )
+        let is_current = version.is_none();
+        let mut read = match version {
+            Some((version, location)) => {
+                self.read_version(&folder.id, &file_path, &version, &location, key)
+                    .await
             }
-        } else {
-            // Read as text
-            let read = Self::read_file_content_static(&self.path_map, &folder, &file_path).await;
-            art = read.art;
-            archive = read.archive;
-            gzip = read.gzip;
-            (read.content, read.exists, read.is_binary, None)
+            None => {
+                let host_path = host_path(&self.path_map, &folder, &file_path);
+                self.read_entry(&host_path, &file_path, key).await
+            }
         };
 
-        let file_content = if !exists_on_disk
+        if is_current
+            && !read.exists
             && logic::display::item_display(&logic::display::ItemInput {
                 base: None,
                 item: &BrowseItem {
                     name: file_path.clone(),
-                    ..browse_item.clone()
+                    ..browse_item
                 },
                 prefix: None,
-                syncing: self.model.syncthing.syncing_files.get(&folder_id),
-                index: self.model.syncthing.need_index.get(&folder_id),
+                syncing: self.model.syncthing.syncing_files.get(&folder.id),
+                index: self.model.syncthing.need_index.get(&folder.id),
                 ignored_exists: None,
                 pending: self
                     .model
                     .pending
-                    .get(&folder_id, &file_path)
+                    .get(&folder.id, &file_path)
                     .map(|c| &c.kind),
             }) == Some(logic::display::ItemDisplay::LocallyDeleted)
         {
-            Err(logic::sync_states::locally_deleted_message().to_string())
-        } else {
-            file_content
+            read.content = Err(logic::sync_states::locally_deleted_message().to_string());
+        }
+
+        let Some(popup) = self.model.ui.file_info_popup.as_mut() else {
+            return;
+        };
+        let content_ok = read.content.is_ok();
+        if is_current {
+            popup.exists_on_disk = read.exists;
+        }
+        popup.file_content = read.content;
+        popup.is_binary = read.is_binary;
+        // The image pane has nothing to draw for a missing file and would show
+        // "Loading image..." forever; the text pane shows why it is missing
+        popup.is_image = Self::is_image_file(&file_path) && read.exists;
+        popup.art = read.art.filter(|_| content_ok);
+        popup.archive = read.archive.filter(|_| content_ok);
+        popup.gzip = read.gzip.filter(|_| content_ok);
+        popup.rendered_rows = None;
+        popup.scroll_offset = 0;
+        popup.raw_view = false;
+    }
+
+    /// Reads saved `version` of `file_path` from the first of its `version_paths` that
+    /// exists under the versions location. A missing file asks for the folder's versions
+    /// again.
+    async fn read_version(
+        &mut self,
+        folder_id: &str,
+        file_path: &str,
+        version: &FileVersion,
+        location: &VersionsLocation,
+        key: String,
+    ) -> TextRead {
+        let Some(host) = location.host.as_deref() else {
+            return TextRead::failed(
+                logic::versions::unmapped_versions_message(&location.container),
+                false,
+            );
+        };
+        let root = host.trim_end_matches('/');
+        for rel in logic::versions::version_paths(file_path, &version.version_time) {
+            let path = format!("{root}/{rel}");
+            if tokio::fs::metadata(&path).await.is_ok() {
+                return self.read_entry(&path, file_path, key).await;
+            }
+        }
+        self.request_folder_versions(folder_id);
+        TextRead::failed(
+            logic::versions::missing_version_message().to_string(),
+            false,
+        )
+    }
+
+    /// Reads the file at `host_path` for the preview; `name` is its path in the folder. An
+    /// image starts loading in the background, and its state arrives on `image_update_tx`
+    /// under `key`.
+    async fn read_entry(&self, host_path: &str, name: &str, key: String) -> TextRead {
+        if !Self::is_image_file(name) {
+            return read_host_file(host_path, name).await;
+        }
+        if tokio::fs::metadata(host_path).await.is_err() {
+            return TextRead::failed("File not found on disk".to_string(), false);
+        }
+        let Some(picker) = self.image_picker.clone() else {
+            return TextRead {
+                is_binary: true,
+                ..TextRead::failed("Image preview disabled".to_string(), true)
+            };
         };
 
-        let file_content_ok = file_content.is_ok();
-
-        // 3. Update popup state with results
-        self.model.ui.file_info_popup = Some(model::FileInfoPopupState {
-            folder_id,
-            file_path,
-            browse_item,
-            file_details,
-            file_content,
-            exists_on_disk,
-            is_binary,
-            // The image pane has nothing to draw for a missing file and would show
-            // "Loading image..." forever; the text pane shows why it is missing
-            is_image: is_image && exists_on_disk,
-            art: art.filter(|_| file_content_ok),
-            archive: archive.filter(|_| file_content_ok),
-            gzip: gzip.filter(|_| file_content_ok),
-            rendered_rows: None,
-            scroll_offset: 0,
-            raw_view: false,
+        let image_tx = self.image_update_tx.clone();
+        let host_path_buf = std::path::PathBuf::from(host_path);
+        tokio::spawn(async move {
+            log_debug(&format!("Background: Loading image {}", key));
+            match Self::load_image_preview(host_path_buf, picker).await {
+                Ok((protocol, metadata)) => {
+                    log_debug(&format!("Background: Image loaded successfully {}", key));
+                    let _ = image_tx.send((
+                        key,
+                        ImagePreviewState::Ready {
+                            protocol: Box::new(protocol),
+                            metadata,
+                        },
+                    ));
+                }
+                Err(metadata) => {
+                    log_debug(&format!("Background: Image load failed {}", key));
+                    let _ = image_tx.send((key, ImagePreviewState::Failed { metadata }));
+                }
+            }
         });
+
+        TextRead {
+            content: Ok("Loading image preview...".to_string()),
+            exists: true,
+            is_binary: true,
+            art: None,
+            archive: None,
+            gzip: None,
+        }
     }
 
     /// Moves the focused level's selection to the adjacent file in display order and
@@ -486,83 +509,65 @@ impl App {
             },
         })
     }
+}
 
-    async fn read_file_content_static(
-        path_map: &HashMap<String, String>,
-        folder: &Folder,
-        relative_path: &str,
-    ) -> TextRead {
-        const MAX_SIZE: u64 = 20 * 1024 * 1024; // 20MB
+/// The host path of `relative_path` in `folder`, through `path_map`.
+fn host_path(path_map: &HashMap<String, String>, folder: &Folder, relative_path: &str) -> String {
+    logic::path::translate_path(&folder.path, relative_path, path_map)
+}
 
-        let failed = |message: String, exists: bool| TextRead {
-            content: Err(message),
-            exists,
+/// Reads the file at `host_path` for the text preview. `name` is the file's path in its
+/// folder: it picks the decoding and the gzip inner name, so a saved version stored under
+/// a tagged name previews like the file it came from.
+async fn read_host_file(host_path: &str, name: &str) -> TextRead {
+    const MAX_SIZE: u64 = 20 * 1024 * 1024; // 20MB
+
+    let metadata = match tokio::fs::metadata(host_path).await {
+        Ok(m) => m,
+        Err(_) => return TextRead::failed("File not found on disk".to_string(), false),
+    };
+
+    if metadata.is_dir() {
+        return TextRead {
+            content: Ok("[Directory]".to_string()),
+            exists: true,
             is_binary: false,
             art: None,
             archive: None,
             gzip: None,
         };
+    }
 
-        // Translate container path to host path
-        let container_path = format!("{}/{}", folder.path.trim_end_matches('/'), relative_path);
-        let mut host_path = container_path.clone();
+    if let Some(read) = App::read_archive_listing(host_path).await {
+        return read;
+    }
+    if let Some(read) = App::read_gzip(host_path, name).await {
+        return read;
+    }
 
-        // Try to map container path to host path using path_map
-        for (container_prefix, host_prefix) in path_map {
-            if container_path.starts_with(container_prefix) {
-                let remainder = container_path.strip_prefix(container_prefix).unwrap_or("");
-                host_path = format!("{}{}", host_prefix.trim_end_matches('/'), remainder);
-                break;
-            }
-        }
+    if metadata.len() > MAX_SIZE {
+        return TextRead::failed(
+            format!(
+                "File too large ({}) - max 20MB",
+                crate::utils::format_bytes(metadata.len())
+            ),
+            true,
+        );
+    }
 
-        let metadata = match tokio::fs::metadata(&host_path).await {
-            Ok(m) => m,
-            Err(_) => return failed("File not found on disk".to_string(), false),
-        };
-
-        if metadata.is_dir() {
-            return TextRead {
-                content: Ok("[Directory]".to_string()),
+    match tokio::fs::read(host_path).await {
+        Ok(bytes) => {
+            let decoded = logic::file::decode_preview_bytes(name, &bytes);
+            TextRead {
+                content: Ok(decoded.text),
                 exists: true,
-                is_binary: false,
-                art: None,
+                is_binary: decoded.is_binary,
+                art: decoded.art,
                 archive: None,
                 gzip: None,
-            };
-        }
-
-        if let Some(read) = Self::read_archive_listing(&host_path).await {
-            return read;
-        }
-        if let Some(read) = Self::read_gzip(&host_path, relative_path).await {
-            return read;
-        }
-
-        if metadata.len() > MAX_SIZE {
-            return failed(
-                format!(
-                    "File too large ({}) - max 20MB",
-                    crate::utils::format_bytes(metadata.len())
-                ),
-                true,
-            );
-        }
-
-        match tokio::fs::read(&host_path).await {
-            Ok(bytes) => {
-                let decoded = logic::file::decode_preview_bytes(&host_path, &bytes);
-                TextRead {
-                    content: Ok(decoded.text),
-                    exists: true,
-                    is_binary: decoded.is_binary,
-                    art: decoded.art,
-                    archive: None,
-                    gzip: None,
-                }
             }
-            Err(e) => failed(format!("Failed to read file: {}", e), true),
         }
+        Err(e) => TextRead::failed(format!("Failed to read file: {}", e), true),
     }
 }
 
@@ -574,6 +579,19 @@ struct TextRead {
     art: Option<logic::file::ArtStyle>,
     archive: Option<logic::archive::ArchiveListing>,
     gzip: Option<logic::gzip::GzipNote>,
+}
+
+impl TextRead {
+    fn failed(message: String, exists: bool) -> Self {
+        TextRead {
+            content: Err(message),
+            exists,
+            is_binary: false,
+            art: None,
+            archive: None,
+            gzip: None,
+        }
+    }
 }
 
 /// Decode the image at `path`, rotated and flipped as its EXIF orientation says. Camera
@@ -671,7 +689,7 @@ mod tests {
             group: None,
             versioning: Default::default(),
         };
-        let read = App::read_file_content_static(&HashMap::new(), &folder, "big.tar").await;
+        let read = read_host_file(&host_path(&HashMap::new(), &folder, "big.tar"), "big.tar").await;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(read.content.is_ok(), "{:?}", read.content);
         assert_eq!(read.archive.map(|a| a.total_files), Some(1));
@@ -703,7 +721,7 @@ mod tests {
             group: None,
             versioning: Default::default(),
         };
-        let read = App::read_file_content_static(&HashMap::new(), &folder, name).await;
+        let read = read_host_file(&host_path(&HashMap::new(), &folder, name), name).await;
         let _ = std::fs::remove_dir_all(&dir);
         read
     }
@@ -761,5 +779,45 @@ mod tests {
         let read = read_one("s.tar.gz", &gzip_bytes(&builder.into_inner().unwrap())).await;
         assert!(read.archive.is_some());
         assert!(read.gzip.is_none());
+    }
+
+    // ========================================
+    // READING BY HOST PATH
+    // ========================================
+
+    #[tokio::test]
+    async fn test_read_host_file_detects_by_name() {
+        let path = write_temp("x.ans~20261127-143005", b"hello\n");
+        let host = path.to_string_lossy().into_owned();
+        let art = read_host_file(&host, "x.ans").await;
+        let plain = read_host_file(&host, "x.txt").await;
+        let _ = std::fs::remove_file(&path);
+        assert!(art.art.is_some());
+        assert!(plain.art.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_read_host_file_gzip_inner_name_from_name() {
+        let path = write_temp("x.json~TAG", &gzip_bytes(br#"{"a":1}"#));
+        let host = path.to_string_lossy().into_owned();
+        let read = read_host_file(&host, "x.json.gz").await;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read.gzip.map(|g| g.inner_name), Some("x.json".to_string()));
+    }
+
+    #[test]
+    fn test_host_path_trims_host_prefix() {
+        let map = HashMap::from([("/data".to_string(), "/home/u/sync/".to_string())]);
+        let folder = Folder {
+            id: "f".into(),
+            label: None,
+            path: "/data/f".into(),
+            paused: false,
+            folder_type: "sendreceive".into(),
+            devices: vec![],
+            group: None,
+            versioning: Default::default(),
+        };
+        assert_eq!(host_path(&map, &folder, "a.md"), "/home/u/sync/f/a.md");
     }
 }

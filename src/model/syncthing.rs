@@ -9,6 +9,7 @@ use std::time::{Instant, SystemTime};
 use crate::api::{ConnectionStats, Device, Folder, FolderStatus, SyncState, SystemStatus};
 use crate::logic::errors::ErrorType;
 use crate::logic::ignore::IgnoreMatcher;
+use crate::logic::versions::VersionMap;
 
 /// Connection state for the Syncthing API
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +146,21 @@ impl NeedFetch {
     }
 }
 
+/// A folder's saved versions and the state of their fetch. One request is in flight at a
+/// time; a request made meanwhile is `queued` and sent when the reply arrives.
+#[derive(Clone, Debug, Default)]
+pub struct FolderVersions {
+    /// Versions per path; `None` until a fetch succeeds, kept when later fetches fail
+    pub by_path: Option<VersionMap>,
+    /// Generation of the request in flight; replies for any other are dropped
+    pub generation: u64,
+    pub in_flight: bool,
+    /// A fetch was asked for while one was in flight
+    pub queued: bool,
+    /// When the next fetch is due
+    pub refetch_at: Option<Instant>,
+}
+
 /// Syncthing API data (external state from Syncthing REST API)
 #[derive(Clone, Debug)]
 pub struct SyncthingModel {
@@ -234,6 +250,15 @@ pub struct SyncthingModel {
     /// Request time of the FileInfo reply that confirmed a pending change per (folder, path);
     /// older replies for that path are dropped
     pub file_info_confirmed_at: HashMap<(String, String), Instant>,
+
+    /// Saved versions per folder (folder_id -> versions)
+    pub versions: HashMap<String, FolderVersions>,
+
+    /// Last generation handed to a versions request; replies for other generations are dropped
+    pub versions_generation: u64,
+
+    /// Set while disconnected; the next connected poll refetches every held folder
+    pub versions_missed_connection: bool,
 }
 
 impl SyncthingModel {
@@ -296,6 +321,9 @@ impl SyncthingModel {
             status_applied_at: HashMap::new(),
             browse_applied_at: HashMap::new(),
             file_info_confirmed_at: HashMap::new(),
+            versions: HashMap::new(),
+            versions_generation: 0,
+            versions_missed_connection: false,
         }
     }
 

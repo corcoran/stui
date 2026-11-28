@@ -579,6 +579,7 @@ mod tests {
             rendered_rows: None,
             scroll_offset: 0,
             raw_view: false,
+            versions: None,
         });
         assert!(modal_open(&model));
     }
@@ -635,6 +636,7 @@ mod tests {
             direct_states: Default::default(),
             ignored_exists: Default::default(),
             translated_base_path: "/data".to_string(),
+            deleted_rows: Default::default(),
         }
     }
 
@@ -666,6 +668,7 @@ mod tests {
             rendered_rows: None,
             scroll_offset: 0,
             raw_view: false,
+            versions: None,
         });
     }
 

@@ -6,7 +6,7 @@ use crate::utils;
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
 };
@@ -47,6 +47,7 @@ fn item_display_label(display: ItemDisplay) -> &'static str {
         ItemDisplay::State(state) => map_sync_state_label(state),
         ItemDisplay::Ignored { .. } => map_sync_state_label(SyncState::Ignored),
         ItemDisplay::LocallyDeleted => "Deleted locally",
+        ItemDisplay::VersionsOnly => "Deleted (saved versions only)",
     }
 }
 
@@ -130,6 +131,7 @@ pub fn build_status_paragraph(
     pending_operations_count: usize,
     out_of_sync_filter_active: bool,
     out_of_sync_filter_progress: Option<NeedPagingProgress>,
+    versions_filter: Option<bool>,
     folder_activity: &HashMap<String, (String, std::time::SystemTime)>,
     last_folder_updates: &HashMap<String, (std::time::SystemTime, String)>,
     connected_device_count: Option<usize>,
@@ -163,49 +165,59 @@ pub fn build_status_paragraph(
             pending_operations_count,
             out_of_sync_filter_active,
             out_of_sync_filter_progress,
+            versions_filter,
         )
     };
 
-    // Parse status_line and color the labels (before colons)
-    let status_spans: Vec<Span> = if status_line.is_empty() {
-        vec![Span::raw("")]
-    } else {
-        let mut spans = vec![];
-        // Split on " | " separator (now used by both folder and breadcrumb views)
-        let parts: Vec<&str> = status_line.split(" | ").collect();
-
-        for (idx, part) in parts.iter().enumerate() {
-            if idx > 0 {
-                spans.push(Span::raw(" | "));
-            }
-
-            // Check if this part is an ignored status (red text)
-            let part_trimmed = part.trim();
-            if part_trimmed == "Ignored" || part_trimmed == "Ignored, not deleted!" {
-                spans.push(Span::styled(
-                    part.to_string(),
-                    Style::default().fg(Color::Red),
-                ));
-            } else if let Some(colon_pos) = part.find(':') {
-                // Split on first colon to separate label from value
-                let label = &part[..=colon_pos];
-                let value = &part[colon_pos + 1..];
-                spans.push(Span::styled(
-                    label.to_string(),
-                    Style::default().fg(Color::Yellow),
-                ));
-                spans.push(Span::raw(value.to_string()));
-            } else {
-                spans.push(Span::raw(part.to_string()));
-            }
-        }
-        spans
-    };
+    let status_spans = status_line_spans(&status_line);
 
     Paragraph::new(vec![Line::from(status_spans)])
         .block(Block::default().borders(Borders::ALL).title("Status"))
         .style(Style::default().fg(Color::Gray))
         .wrap(Wrap { trim: false })
+}
+
+/// Split a status line on " | " and color each label (before the colon); the value of
+/// `Filter:` is highlighted
+fn status_line_spans(status_line: &str) -> Vec<Span<'static>> {
+    if status_line.is_empty() {
+        return vec![Span::raw("")];
+    }
+    let mut spans = vec![];
+    for (idx, part) in status_line.split(" | ").enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw(" | "));
+        }
+
+        let part_trimmed = part.trim();
+        if part_trimmed == "Ignored" || part_trimmed == "Ignored, not deleted!" {
+            spans.push(Span::styled(
+                part.to_string(),
+                Style::default().fg(Color::Red),
+            ));
+        } else if let Some(colon_pos) = part.find(':') {
+            // Split on first colon to separate label from value
+            let label = &part[..=colon_pos];
+            let value = &part[colon_pos + 1..];
+            spans.push(Span::styled(
+                label.to_string(),
+                Style::default().fg(Color::Yellow),
+            ));
+            if label == "Filter:" {
+                spans.push(Span::styled(
+                    value.to_string(),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::raw(value.to_string()));
+            }
+        } else {
+            spans.push(Span::raw(part.to_string()));
+        }
+    }
+    spans
 }
 
 /// Build activity status content for folder view (focus_level == 0)
@@ -310,6 +322,7 @@ fn build_status_line(
     pending_operations_count: usize,
     out_of_sync_filter_active: bool,
     out_of_sync_filter_progress: Option<NeedPagingProgress>,
+    versions_filter: Option<bool>,
 ) -> String {
     if focus_level == 0 {
         // Show selected folder status
@@ -456,6 +469,11 @@ fn build_status_line(
                 None => filter_desc.to_string(),
             });
         }
+        match versions_filter {
+            Some(true) => metrics.push("Filter: Versions (loading)".to_string()),
+            Some(false) => metrics.push("Filter: Versions".to_string()),
+            None => {}
+        }
 
         // Show pending operations count if any
         if pending_operations_count > 0 {
@@ -537,6 +555,7 @@ pub fn render_status_bar(
     pending_operations_count: usize,
     out_of_sync_filter_active: bool,
     out_of_sync_filter_progress: Option<NeedPagingProgress>,
+    versions_filter: Option<bool>,
     folder_activity: &HashMap<String, (String, std::time::SystemTime)>,
     last_folder_updates: &HashMap<String, (std::time::SystemTime, String)>,
     connected_device_count: Option<usize>,
@@ -559,6 +578,7 @@ pub fn render_status_bar(
         pending_operations_count,
         out_of_sync_filter_active,
         out_of_sync_filter_progress,
+        versions_filter,
         folder_activity,
         last_folder_updates,
         connected_device_count,
@@ -586,6 +606,7 @@ pub fn calculate_status_height(
     pending_operations_count: usize,
     out_of_sync_filter_active: bool,
     out_of_sync_filter_progress: Option<NeedPagingProgress>,
+    versions_filter: Option<bool>,
     folder_activity: &HashMap<String, (String, std::time::SystemTime)>,
     last_folder_updates: &HashMap<String, (std::time::SystemTime, String)>,
     connected_device_count: Option<usize>,
@@ -620,41 +641,11 @@ pub fn calculate_status_height(
             pending_operations_count,
             out_of_sync_filter_active,
             out_of_sync_filter_progress,
+            versions_filter,
         )
     };
 
-    // Parse status_line and color the labels (same as in build_status_paragraph)
-    let status_spans: Vec<Span> = if status_line.is_empty() {
-        vec![Span::raw("")]
-    } else {
-        let mut spans = vec![];
-        let parts: Vec<&str> = status_line.split(" | ").collect();
-
-        for (idx, part) in parts.iter().enumerate() {
-            if idx > 0 {
-                spans.push(Span::raw(" | "));
-            }
-
-            let part_trimmed = part.trim();
-            if part_trimmed == "Ignored" || part_trimmed == "Ignored, not deleted!" {
-                spans.push(Span::styled(
-                    part.to_string(),
-                    Style::default().fg(Color::Red),
-                ));
-            } else if let Some(colon_pos) = part.find(':') {
-                let label = &part[..=colon_pos];
-                let value = &part[colon_pos + 1..];
-                spans.push(Span::styled(
-                    label.to_string(),
-                    Style::default().fg(Color::Yellow),
-                ));
-                spans.push(Span::raw(value.to_string()));
-            } else {
-                spans.push(Span::raw(part.to_string()));
-            }
-        }
-        spans
-    };
+    let status_spans = status_line_spans(&status_line);
 
     // Create paragraph WITHOUT block for accurate line counting
     let paragraph_for_counting =
@@ -832,6 +823,7 @@ mod tests {
             0,
             true,
             progress,
+            None,
         )
     }
 
@@ -870,6 +862,49 @@ mod tests {
         assert!(!status.contains('('), "{}", status);
     }
 
+    // ========================================
+    // VERSIONS FILTER LABEL
+    // ========================================
+
+    #[test]
+    fn test_versions_filter_text() {
+        let icon_renderer = IconRenderer::new(
+            crate::ui::icons::IconMode::Emoji,
+            crate::ui::icons::IconTheme::default(),
+        );
+        let line = |versions_filter| {
+            build_status_line(
+                &icon_renderer,
+                1,
+                &[],
+                &HashMap::new(),
+                None,
+                Some("Media".to_string()),
+                None,
+                Some(5),
+                None,
+                "A-Z",
+                false,
+                None,
+                None,
+                0,
+                false,
+                None,
+                versions_filter,
+            )
+        };
+        let on = line(Some(false));
+        assert!(on.contains("Filter: Versions"), "{}", on);
+        assert!(!on.contains("(loading)"), "{}", on);
+        let loading = line(Some(true));
+        assert!(
+            loading.contains("Filter: Versions (loading)"),
+            "{}",
+            loading
+        );
+        assert!(!line(None).contains("Filter:"));
+    }
+
     // Tests for file/directory state display in breadcrumb view
     #[test]
     fn test_file_state_display_synced() {
@@ -898,6 +933,7 @@ mod tests {
             None,
             0,
             false, // out_of_sync_filter_active
+            None,
             None,
         );
         assert!(status.contains("📄✅ Synced"));
@@ -931,6 +967,7 @@ mod tests {
             0,
             false, // out_of_sync_filter_active
             None,
+            None,
         );
         assert!(status.contains("📄❗ Out of Sync"));
         assert!(status.contains("Selected: test.txt"));
@@ -962,6 +999,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
         );
         assert!(status.contains("📄💻 Local Only"));
@@ -995,6 +1033,7 @@ mod tests {
             0,
             false,
             None,
+            None,
         );
         assert!(status.contains("📄⛅ Remote Only"));
         assert!(status.contains("Selected: test.txt"));
@@ -1026,6 +1065,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
         );
         assert!(status.contains("📄🔄 Syncing"));
@@ -1060,6 +1100,7 @@ mod tests {
             0,
             false,
             None,
+            None,
         );
         assert!(status.contains("📁✅ Synced"));
         assert!(status.contains("Selected: subdir/"));
@@ -1091,6 +1132,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
         );
         assert!(status.contains("📄🔇 Ignored"));
@@ -1124,6 +1166,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
         );
         assert!(status.contains("📄🚫 Ignored"));
@@ -1159,6 +1202,7 @@ mod tests {
             0,
             false,
             None,
+            None,
         );
         assert!(status.contains("📄❓ Unknown"));
         assert!(status.contains("Selected: test.txt"));
@@ -1187,6 +1231,7 @@ mod tests {
             None,
             0,
             false,
+            None,
             None,
         );
         assert!(!status.contains("Synced"));
@@ -1291,5 +1336,37 @@ mod tests {
         );
         assert_eq!(content.left, "🕐 No recent activity");
         assert_eq!(content.right, "📡 2 devices connected");
+    }
+
+    #[test]
+    fn test_versions_only_label() {
+        assert_eq!(
+            item_display_label(ItemDisplay::VersionsOnly),
+            "Deleted (saved versions only)"
+        );
+    }
+
+    // ========================================
+    // STATUS LINE SPANS
+    // ========================================
+
+    #[test]
+    fn test_filter_value_is_highlighted() {
+        let spans = status_line_spans("Sort: A-Z | Filter: Versions (loading) | Items: 3");
+        let at = spans
+            .iter()
+            .position(|s| s.content == "Filter:")
+            .expect("Filter label");
+        assert_eq!(spans[at].style.fg, Some(Color::Yellow));
+        assert_eq!(spans[at + 1].content, " Versions (loading)");
+        assert_eq!(spans[at + 1].style.fg, Some(Color::Cyan));
+        assert!(spans[at + 1].style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn test_other_values_stay_unstyled() {
+        let spans = status_line_spans("Sort: A-Z | Filter: Active");
+        let sort = spans.iter().find(|s| s.content == " A-Z").expect("sort");
+        assert_eq!(sort.style, Style::default());
     }
 }

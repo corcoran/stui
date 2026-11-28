@@ -86,6 +86,7 @@ fn create_test_level_with_filter() -> BreadcrumbLevel {
         direct_states: Default::default(),
         ignored_exists: std::collections::HashMap::new(),
         translated_base_path: "/test/path".to_string(),
+        deleted_rows: Default::default(),
     }
 }
 

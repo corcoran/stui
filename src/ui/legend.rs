@@ -6,6 +6,29 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
+/// The breadcrumb filter that is on, drawn as a chip in the legend
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveFilter {
+    None,
+    OutOfSync,
+    Versions,
+}
+
+/// Key and label of a legend entry; the active filter's entry is a cyan chip
+fn entry_spans(key: &'static str, label: &'static str, active: bool) -> [Span<'static>; 3] {
+    let (key_style, label_style) = if active {
+        let chip = Style::default().fg(Color::Black).bg(Color::Cyan);
+        (chip, chip)
+    } else {
+        (Style::default().fg(Color::Yellow), Style::default())
+    };
+    [
+        Span::styled(key, key_style),
+        Span::styled(label, label_style),
+        Span::raw("  "),
+    ]
+}
+
 /// Build hotkey spans (extracted for testability)
 fn build_hotkey_spans(
     vim_mode: bool,
@@ -14,6 +37,7 @@ fn build_hotkey_spans(
     search_mode: bool,
     has_search_query: bool,
     can_undelete: bool,
+    active_filter: ActiveFilter,
 ) -> Vec<Span<'static>> {
     let mut hotkey_spans = vec![];
 
@@ -89,12 +113,18 @@ fn build_hotkey_spans(
             ]);
         }
 
-        // While typing a search, `f` goes into the query
+        // While typing a search, `f` and `v` go into the query
         if !search_mode {
-            hotkey_spans.extend(vec![
-                Span::styled("f", Style::default().fg(Color::Yellow)),
-                Span::raw(":Filter  "),
-            ]);
+            hotkey_spans.extend(entry_spans(
+                "f",
+                ":Filter",
+                active_filter == ActiveFilter::OutOfSync,
+            ));
+            hotkey_spans.extend(entry_spans(
+                "v",
+                ":Versions",
+                active_filter == ActiveFilter::Versions,
+            ));
         }
 
         if can_undelete {
@@ -162,6 +192,7 @@ pub fn build_legend_paragraph(
     search_mode: bool,
     has_search_query: bool,
     can_undelete: bool,
+    active_filter: ActiveFilter,
 ) -> Paragraph<'static> {
     let hotkey_spans = build_hotkey_spans(
         vim_mode,
@@ -170,6 +201,7 @@ pub fn build_legend_paragraph(
         search_mode,
         has_search_query,
         can_undelete,
+        active_filter,
     );
     let hotkey_line = Line::from(hotkey_spans);
 
@@ -190,6 +222,7 @@ pub fn render_legend(
     search_mode: bool,
     has_search_query: bool,
     can_undelete: bool,
+    active_filter: ActiveFilter,
 ) {
     let legend = build_legend_paragraph(
         vim_mode,
@@ -198,6 +231,7 @@ pub fn render_legend(
         search_mode,
         has_search_query,
         can_undelete,
+        active_filter,
     );
     f.render_widget(legend, area);
 }
@@ -212,6 +246,7 @@ pub fn calculate_legend_height(
     search_mode: bool,
     has_search_query: bool,
     can_undelete: bool,
+    active_filter: ActiveFilter,
 ) -> u16 {
     // Build paragraph WITHOUT block borders for accurate line counting
     // (line_count() doesn't account for borders correctly when block is attached)
@@ -222,6 +257,7 @@ pub fn calculate_legend_height(
         search_mode,
         has_search_query,
         can_undelete,
+        active_filter,
     );
     let hotkey_line = Line::from(hotkey_spans);
 
@@ -246,10 +282,18 @@ mod tests {
     #[test]
     fn test_log_key_in_folder_view_only() {
         let text = |focus_level| {
-            build_hotkey_spans(false, focus_level, false, false, false, false)
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>()
+            build_hotkey_spans(
+                false,
+                focus_level,
+                false,
+                false,
+                false,
+                false,
+                ActiveFilter::None,
+            )
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>()
         };
         assert!(text(0).contains("u:Updates  L:Log  v:Versioning  "));
         assert!(!text(1).contains("L:Log"));
@@ -279,6 +323,7 @@ mod tests {
                 false,
                 false,
                 can_undelete,
+                ActiveFilter::None,
             ))
         };
         assert!(text(1, true).contains("u:Undelete"));
@@ -298,6 +343,7 @@ mod tests {
             search_mode,
             has_search_query,
             false,
+            ActiveFilter::None,
         ))
     }
 
@@ -318,6 +364,14 @@ mod tests {
     }
 
     #[test]
+    fn test_versions_key_in_breadcrumbs() {
+        assert!(legend_text(1, false, false).contains("f:Filter  v:Versions  "));
+        assert!(legend_text(1, false, true).contains("v:Versions"));
+        assert!(!legend_text(0, false, false).contains("v:Versions"));
+        assert!(!legend_text(1, true, false).contains("v:Versions"));
+    }
+
+    #[test]
     fn test_legend_shows_open_web_ui_in_folder_view() {
         // In folder view (focus_level == 0), legend should show "o:Open Syncthing Web UI"
         let spans = build_hotkey_spans(
@@ -327,6 +381,7 @@ mod tests {
             false, // search_mode
             false, // has_search_query
             false, // can_undelete
+            ActiveFilter::None,
         );
 
         let text = spans_to_text(&spans);
@@ -347,6 +402,7 @@ mod tests {
             false, // search_mode
             false, // has_search_query
             false, // can_undelete
+            ActiveFilter::None,
         );
 
         let text = spans_to_text(&spans);
@@ -373,6 +429,7 @@ mod tests {
             false, // search_mode
             false, // has_search_query
             false, // can_undelete
+            ActiveFilter::None,
         );
 
         let text = spans_to_text(&spans);
@@ -391,6 +448,7 @@ mod tests {
             false, // search_mode
             false, // has_search_query
             false, // can_undelete
+            ActiveFilter::None,
         );
 
         let text = spans_to_text(&spans);
@@ -406,11 +464,13 @@ mod tests {
         // Test that 'o' key behavior changes based on focus_level
 
         // Folder view (focus_level == 0)
-        let folder_spans = build_hotkey_spans(false, 0, false, false, false, false);
+        let folder_spans =
+            build_hotkey_spans(false, 0, false, false, false, false, ActiveFilter::None);
         let folder_text = spans_to_text(&folder_spans);
 
         // Breadcrumb view (focus_level > 0)
-        let breadcrumb_spans = build_hotkey_spans(false, 1, false, false, false, false);
+        let breadcrumb_spans =
+            build_hotkey_spans(false, 1, false, false, false, false, ActiveFilter::None);
         let breadcrumb_text = spans_to_text(&breadcrumb_spans);
 
         // Verify they're different
@@ -426,5 +486,78 @@ mod tests {
             breadcrumb_text.contains("Copy path"),
             "Breadcrumb view should have 'Copy path' option"
         );
+    }
+
+    // ========================================
+    // ACTIVE FILTER CHIP
+    // ========================================
+
+    fn chip_styles(active: ActiveFilter) -> Vec<(String, Option<Color>, Option<Color>)> {
+        build_hotkey_spans(true, 1, false, false, false, false, active)
+            .into_iter()
+            .filter(|s| {
+                matches!(
+                    s.content.as_ref(),
+                    "f" | ":Filter" | "v" | ":Versions" | ":Filter  " | ":Versions  "
+                )
+            })
+            .map(|s| (s.content.to_string(), s.style.fg, s.style.bg))
+            .collect()
+    }
+
+    fn style_of(
+        styles: &[(String, Option<Color>, Option<Color>)],
+        content: &str,
+    ) -> (Option<Color>, Option<Color>) {
+        let (_, fg, bg) = styles
+            .iter()
+            .find(|(c, _, _)| c == content)
+            .unwrap_or_else(|| panic!("no span {content:?}"));
+        (*fg, *bg)
+    }
+
+    #[test]
+    fn test_versions_filter_chip() {
+        let styles = chip_styles(ActiveFilter::Versions);
+        for content in ["v", ":Versions"] {
+            assert_eq!(
+                style_of(&styles, content),
+                (Some(Color::Black), Some(Color::Cyan))
+            );
+        }
+        for content in ["f", ":Filter"] {
+            assert_ne!(style_of(&styles, content).1, Some(Color::Cyan));
+        }
+    }
+
+    #[test]
+    fn test_out_of_sync_filter_chip() {
+        let styles = chip_styles(ActiveFilter::OutOfSync);
+        for content in ["f", ":Filter"] {
+            assert_eq!(
+                style_of(&styles, content),
+                (Some(Color::Black), Some(Color::Cyan))
+            );
+        }
+        for content in ["v", ":Versions"] {
+            assert_ne!(style_of(&styles, content).1, Some(Color::Cyan));
+        }
+    }
+
+    #[test]
+    fn test_no_chip_without_active_filter() {
+        let spans = build_hotkey_spans(true, 1, false, false, false, false, ActiveFilter::None);
+        assert!(spans.iter().all(|s| s.style.bg.is_none()));
+    }
+
+    #[test]
+    fn test_chip_keeps_legend_text() {
+        let text = |active| {
+            spans_to_text(&build_hotkey_spans(
+                true, 1, false, false, false, false, active,
+            ))
+        };
+        assert_eq!(text(ActiveFilter::Versions), text(ActiveFilter::None));
+        assert_eq!(text(ActiveFilter::OutOfSync), text(ActiveFilter::None));
     }
 }

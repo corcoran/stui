@@ -3,11 +3,12 @@
 //! These types are used across multiple sub-models and represent
 //! fundamental domain concepts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
-use crate::api::{BrowseItem, FileDetails, LocalChangedFile, LogLine, SyncState};
+use crate::api::{BrowseItem, FileDetails, FileVersion, LocalChangedFile, LogLine, SyncState};
 use crate::logic::system_log::LogFilter;
+use crate::logic::versioning::VersionsLocation;
 
 /// Vim command state for tracking double-key commands like 'gg'
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +104,8 @@ pub struct BreadcrumbLevel {
     pub direct_states: HashMap<String, SyncState>,
     pub ignored_exists: HashMap<String, bool>,
     pub translated_base_path: String,
+    /// Names in `filtered_items` that exist only as saved versions
+    pub deleted_rows: HashSet<String>,
 }
 
 impl BreadcrumbLevel {
@@ -150,7 +153,24 @@ pub struct FileInfoPopupState {
     pub rendered_rows: Option<RenderedRows>,
     pub scroll_offset: u16,
     pub raw_view: bool,
+    /// The file's saved versions; `None` when none are held for it
+    pub versions: Option<PreviewVersions>,
     // image_state moved to Runtime - ImagePreviewState is not Clone
+}
+
+/// The previewed file's saved versions and the entry shown. The content fields of
+/// `FileInfoPopupState` hold the selected entry; `browse_item`, `file_details` and
+/// `exists_on_disk` always describe the file in the folder.
+#[derive(Clone, Debug)]
+pub struct PreviewVersions {
+    /// Newest first
+    pub entries: Vec<FileVersion>,
+    /// False for a file that exists only as saved versions
+    pub has_current: bool,
+    /// Index into `entries`; `None` is the current file
+    pub selected: Option<usize>,
+    pub location: VersionsLocation,
+    pub trash_can: bool,
 }
 
 /// Preview rows for one pane width and raw/formatted choice. Holding them means a frame
@@ -168,6 +188,26 @@ impl FileInfoPopupState {
         self.gzip
             .as_ref()
             .map_or(&self.file_path, |g| &g.inner_name)
+    }
+
+    /// Key of the shown entry's image state: the file path, with `~{versionTime}` on a
+    /// saved version
+    pub fn image_key(&self) -> String {
+        match self
+            .versions
+            .as_ref()
+            .and_then(PreviewVersions::selected_version)
+        {
+            Some(version) => format!("{}~{}", self.file_path, version.version_time),
+            None => self.file_path.clone(),
+        }
+    }
+}
+
+impl PreviewVersions {
+    /// The selected saved version; `None` on Current
+    pub fn selected_version(&self) -> Option<&FileVersion> {
+        self.entries.get(self.selected?)
     }
 }
 
@@ -209,6 +249,13 @@ pub struct OutOfSyncFilterState {
     pub last_refresh: SystemTime,
     /// Selection the filter couldn't honour because the item wasn't loaded yet
     pub pending_selection: Option<PendingSelection>,
+}
+
+/// Versions filter in the breadcrumbs; `loading` until the folder's versions arrive
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionsFilterState {
+    pub folder_id: String,
+    pub loading: bool,
 }
 
 /// An item to select once a later need page brings it into the filtered list
@@ -455,6 +502,7 @@ mod tests {
             direct_states: Default::default(),
             ignored_exists: HashMap::new(),
             translated_base_path: "/test".to_string(),
+            deleted_rows: Default::default(),
             filtered_items: None,
         };
 
@@ -504,6 +552,7 @@ mod tests {
             direct_states: Default::default(),
             ignored_exists: HashMap::new(),
             translated_base_path: "/test".to_string(),
+            deleted_rows: Default::default(),
         };
 
         // BUG: selected_item() returns items[0] = dir1 instead of filtered_items[0] = dir2
@@ -544,6 +593,7 @@ mod tests {
             direct_states: Default::default(),
             ignored_exists: HashMap::new(),
             translated_base_path: "/test".to_string(),
+            deleted_rows: Default::default(),
             filtered_items: Some(vec![]), // Zero matches - should show empty list
         };
 
@@ -583,6 +633,7 @@ mod tests {
             direct_states: Default::default(),
             ignored_exists: HashMap::new(),
             translated_base_path: "/test".to_string(),
+            deleted_rows: Default::default(),
             filtered_items: None, // No filter active
         };
 

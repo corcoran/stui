@@ -171,6 +171,7 @@ pub(crate) fn view_folder_root(app: &mut App, folder: &str, items: Vec<BrowseIte
         direct_states: Default::default(),
         ignored_exists: HashMap::new(),
         translated_base_path: format!("/data/{}", folder),
+        deleted_rows: Default::default(),
     }];
     app.model.navigation.focus_level = 1;
 }

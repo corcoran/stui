@@ -33,21 +33,20 @@ impl App {
             let sort_mode = self.model.ui.sort_mode;
             let reverse = self.model.ui.sort_reverse;
 
-            // Use provided name if given, otherwise get currently selected item name
-            let selected_name = preserve_selection_name.or_else(|| {
-                level
-                    .selected_index
-                    .and_then(|idx| level.items.get(idx))
-                    .map(|item| item.name.clone())
-            });
+            // Use provided name if given, otherwise get currently selected item name.
+            // `selected_index` points into the displayed rows, which a filter keeps apart
+            // from `items`.
+            let selected_name = preserve_selection_name
+                .or_else(|| level.selected_item().map(|item| item.name.clone()));
 
             logic::sorting::sort_browse_items(&mut level.items, sort_mode, reverse, &states);
 
             // Restore selection to the same item
             if let Some(name) = selected_name {
-                let new_idx = logic::navigation::find_item_index_by_name(&level.items, &name);
+                let new_idx =
+                    logic::navigation::find_item_index_by_name(level.display_items(), &name);
                 level.selected_index = new_idx.or(Some(0)); // Default to first item if not found
-            } else if !level.items.is_empty() {
+            } else if !level.display_items().is_empty() {
                 // No previous selection, select first item
                 level.selected_index = Some(0);
             }
@@ -83,7 +82,9 @@ impl App {
             self.sort_all_levels(); // Apply to all levels
 
             // Re-apply filters if active (filters must reflect new sort order)
-            if self.model.ui.out_of_sync_filter.is_some() {
+            if self.model.ui.versions_filter.is_some() {
+                self.apply_versions_filter();
+            } else if self.model.ui.out_of_sync_filter.is_some() {
                 self.apply_out_of_sync_filter();
             } else if !self.model.ui.search_query.is_empty() {
                 self.apply_search_filter();
@@ -100,7 +101,9 @@ impl App {
             self.sort_all_levels(); // Apply to all levels
 
             // Re-apply filters if active (filters must reflect new sort order)
-            if self.model.ui.out_of_sync_filter.is_some() {
+            if self.model.ui.versions_filter.is_some() {
+                self.apply_versions_filter();
+            } else if self.model.ui.out_of_sync_filter.is_some() {
                 self.apply_out_of_sync_filter();
             } else if !self.model.ui.search_query.is_empty() {
                 self.apply_search_filter();

@@ -32,6 +32,7 @@ pub fn calculate_layout(
     status_height: u16,
     search_visible: bool,
     can_undelete: bool,
+    active_filter: super::legend::ActiveFilter,
 ) -> LayoutInfo {
     // Calculate dynamic legend height based on terminal width and content
     // Note: We use search_visible for both parameters since we need visibility for layout
@@ -43,6 +44,7 @@ pub fn calculate_layout(
         search_visible, // search_mode (approximation for layout)
         search_visible, // has_search_query (approximation for layout)
         can_undelete,
+        active_filter,
     );
 
     let search_height = if search_visible { 3 } else { 0 };

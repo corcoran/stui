@@ -9,7 +9,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Format ISO timestamp into local-time string (e.g., "2025-10-26 20:58")
 fn format_timestamp(timestamp: &str) -> String {
@@ -45,6 +45,34 @@ fn format_human_size(size: u64) -> String {
     crate::logic::formatting::format_human_size(size)
 }
 
+/// Pushes the name, then the version count dimmed right after it.
+fn push_name<'a>(spans: &mut Vec<Span<'a>>, item: &'a BrowseItem, count: Option<&'a str>) {
+    spans.push(Span::raw(&item.name));
+    if let Some(count) = count {
+        spans.push(Span::styled(
+            count,
+            Style::default().fg(Color::Rgb(120, 120, 120)),
+        ));
+    }
+}
+
+/// The longest prefix of `name` that, followed by `…`, fits in `max_width` columns. A
+/// double-width character that doesn't fit is left out whole.
+fn shorten_name(name: &str, max_width: usize) -> String {
+    let mut shortened = String::new();
+    let mut used = 1; // the ellipsis
+    for c in name.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w > max_width {
+            break;
+        }
+        used += w;
+        shortened.push(c);
+    }
+    shortened.push('…');
+    shortened
+}
+
 /// Build a list item with icon, name, and optional timestamp/size info
 fn build_list_item<'a>(
     item: &'a BrowseItem,
@@ -52,6 +80,7 @@ fn build_list_item<'a>(
     panel_width: u16,
     display_mode: DisplayMode,
     add_spacing: bool,
+    count: Option<&'a str>,
 ) -> ListItem<'a> {
     let is_directory = item.item_type == "FILE_INFO_TYPE_DIRECTORY";
 
@@ -62,18 +91,38 @@ fn build_list_item<'a>(
         vec![]
     };
 
+    // A row with a version count drops its info and shortens the name rather than push the
+    // count past the panel edge
+    if let Some(count) = count {
+        // Borders (2) and the 2-column marker leave the row `panel_width - 4`
+        let available = panel_width.saturating_sub(4) as usize;
+        let icon_width: usize = icon_spans.iter().map(|s| s.content.width()).sum();
+        let fixed = icon_width + count.width();
+        if fixed + item.name.width() > available {
+            let name = shorten_name(&item.name, available.saturating_sub(fixed));
+            let mut line_spans = spacing_prefix;
+            line_spans.extend(icon_spans);
+            line_spans.push(Span::raw(name));
+            line_spans.push(Span::styled(
+                count,
+                Style::default().fg(Color::Rgb(120, 120, 120)),
+            ));
+            return ListItem::new(Line::from(line_spans));
+        }
+    }
+
     // If no display mode, just show icon + name
     if display_mode == DisplayMode::Off || item.mod_time.is_empty() {
         let mut line_spans = spacing_prefix;
         line_spans.extend(icon_spans);
-        line_spans.push(Span::raw(&item.name));
+        push_name(&mut line_spans, item, count);
         return ListItem::new(Line::from(line_spans));
     }
 
     // Build display with timestamp and/or size
     let full_timestamp = format_timestamp(&item.mod_time);
     let icon_string: String = icon_spans.iter().map(|s| s.content.as_ref()).collect();
-    let icon_and_name = format!("{}{}", icon_string, item.name);
+    let icon_and_name = format!("{}{}{}", icon_string, item.name, count.unwrap_or(""));
 
     // Calculate available space: panel_width - borders(2) - highlight(2) - padding(2)
     let available_width = panel_width.saturating_sub(6) as usize;
@@ -105,7 +154,7 @@ fn build_list_item<'a>(
         let padding = available_width - name_width - info_width;
         let mut line_spans = spacing_prefix.clone();
         line_spans.extend(icon_spans);
-        line_spans.push(Span::raw(&item.name));
+        push_name(&mut line_spans, item, count);
         line_spans.push(Span::raw(" ".repeat(padding)));
         line_spans.push(Span::styled(
             info_string,
@@ -151,7 +200,7 @@ fn build_list_item<'a>(
             let padding = available_width - name_width - info_width;
             let mut line_spans = spacing_prefix.clone();
             line_spans.extend(icon_spans);
-            line_spans.push(Span::raw(&item.name));
+            push_name(&mut line_spans, item, count);
             line_spans.push(Span::raw(" ".repeat(padding)));
             line_spans.push(Span::styled(
                 truncated_info,
@@ -164,7 +213,7 @@ fn build_list_item<'a>(
     // Not enough room for info, just show name
     let mut line_spans = spacing_prefix;
     line_spans.extend(icon_spans);
-    line_spans.push(Span::raw(&item.name));
+    push_name(&mut line_spans, item, count);
     ListItem::new(Line::from(line_spans))
 }
 
@@ -176,6 +225,7 @@ pub fn render_breadcrumb_panel(
     items: &[BrowseItem],                     // Source items (unfiltered)
     filtered_items: Option<&Vec<BrowseItem>>, // Filtered view
     displays: &std::collections::HashMap<String, ItemDisplay>, // Absent: still loading
+    counts: &std::collections::HashMap<String, String>, // Row name -> version count text
     state: &mut ratatui::widgets::ListState,
     title: &str,
     is_focused: bool,
@@ -205,6 +255,7 @@ pub fn render_breadcrumb_panel(
                 panel_width,
                 display_mode,
                 !is_focused && !is_parent_selected, // Add spacing when neither focused nor parent selected
+                counts.get(&item.name).map(String::as_str),
             )
         })
         .collect();
@@ -251,7 +302,7 @@ pub fn render_breadcrumb_panel(
 
     // Render scrollbar if list is longer than visible area
     let viewport_height = area.height.saturating_sub(2) as usize; // Subtract borders
-    let total_items = items.len();
+    let total_items = display_items.len();
 
     if total_items > viewport_height && (is_focused || is_parent_selected) {
         // Calculate scroll position from ListState
@@ -318,5 +369,293 @@ mod tests {
     #[test]
     fn test_timestamp_unparseable_without_t_returns_whole_string() {
         assert_eq!(est_fmt("garbage"), "garbage");
+    }
+
+    // ========================================
+    // VERSION COUNTS AND SCROLLBAR
+    // ========================================
+
+    use crate::ui::icons::{IconMode, IconTheme};
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+    use std::collections::HashMap;
+
+    fn file(name: &str) -> BrowseItem {
+        BrowseItem {
+            name: name.to_string(),
+            item_type: "FILE_INFO_TYPE_FILE".to_string(),
+            mod_time: "2025-01-15T22:30:00Z".to_string(),
+            size: 2048,
+        }
+    }
+
+    fn draw(
+        width: u16,
+        height: u16,
+        items: &[BrowseItem],
+        filtered: Option<&Vec<BrowseItem>>,
+        counts: &HashMap<String, String>,
+        mode: DisplayMode,
+    ) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let icons = IconRenderer::new(IconMode::Emoji, IconTheme::default());
+        let displays = HashMap::new();
+        let mut state = ratatui::widgets::ListState::default();
+        state.select(Some(0));
+        terminal
+            .draw(|f| {
+                render_breadcrumb_panel(
+                    f,
+                    f.area(),
+                    items,
+                    filtered,
+                    &displays,
+                    counts,
+                    &mut state,
+                    "t",
+                    true,
+                    false,
+                    mode,
+                    &icons,
+                    "",
+                    None,
+                );
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        let mut out = String::new();
+        let mut skip = 0;
+        for x in 0..buf.area.width {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let symbol = buf[(x, y)].symbol();
+            skip = symbol.width().saturating_sub(1);
+            out.push_str(symbol);
+        }
+        out
+    }
+
+    fn counts_of(name: &str, text: &str) -> HashMap<String, String> {
+        HashMap::from([(name.to_string(), text.to_string())])
+    }
+
+    #[test]
+    fn test_count_follows_name() {
+        let items = [file("a.md")];
+        let buf = draw(
+            30,
+            5,
+            &items,
+            None,
+            &counts_of("a.md", " ⏪2"),
+            DisplayMode::Off,
+        );
+        assert!(
+            row_text(&buf, 1).contains("a.md ⏪2"),
+            "{}",
+            row_text(&buf, 1)
+        );
+    }
+
+    #[test]
+    fn test_count_kept_when_info_shortened() {
+        let items = [file("abcdefgh")];
+        let buf = draw(
+            30,
+            5,
+            &items,
+            None,
+            &counts_of("abcdefgh", " ⏪2"),
+            DisplayMode::TimestampAndSize,
+        );
+        let row = row_text(&buf, 1);
+        assert!(row.contains("abcdefgh ⏪2"), "{row}");
+        assert!(!row.contains("2025-"), "info should be shortened: {row}");
+    }
+
+    #[test]
+    fn test_count_in_narrow_panel_does_not_panic() {
+        let name = "n".repeat(40);
+        let items = [file(&name)];
+        for mode in [DisplayMode::Off, DisplayMode::TimestampAndSize] {
+            draw(8, 5, &items, None, &counts_of(&name, " ⏪12"), mode);
+        }
+    }
+
+    #[test]
+    fn test_scrollbar_uses_displayed_rows() {
+        let items: Vec<BrowseItem> = (0..50).map(|i| file(&format!("f{i}"))).collect();
+        let filtered: Vec<BrowseItem> = items[..3].to_vec();
+        let buf = draw(
+            30,
+            5,
+            &items,
+            Some(&filtered),
+            &HashMap::new(),
+            DisplayMode::Off,
+        );
+        let right = buf.area.width - 1;
+        for y in 1..buf.area.height - 1 {
+            let sym = buf[(right, y)].symbol().to_string();
+            assert!(!["↑", "↓", "█"].contains(&sym.as_str()), "row {y}: {sym}");
+        }
+    }
+
+    // ========================================
+    // NAME SHORTENING
+    // ========================================
+
+    /// Panel text between the borders on the first item row, without trailing blanks
+    fn inner_row(buf: &Buffer) -> String {
+        let row = row_text(buf, 1);
+        let inner: String = row.chars().skip(1).collect();
+        inner.trim_end_matches([' ', '│']).to_string()
+    }
+
+    fn row_width(item: &BrowseItem, panel_width: u16, mode: DisplayMode, count: &str) -> usize {
+        build_list_item(
+            item,
+            vec![Span::raw("📄 ")],
+            panel_width,
+            mode,
+            false,
+            Some(count),
+        )
+        .width()
+    }
+
+    #[test]
+    fn test_long_name_shortened_to_keep_count() {
+        let name = "x".repeat(60);
+        let items = [file(&name)];
+        for mode in [DisplayMode::Off, DisplayMode::TimestampAndSize] {
+            let buf = draw(30, 5, &items, None, &counts_of(&name, " ⏪3"), mode);
+            let row = inner_row(&buf);
+            assert!(row.ends_with("… ⏪3"), "{row}");
+            assert!(!row.contains("2025-"), "{row}");
+            assert!(row_width(&items[0], 30, mode, " ⏪3") <= 30 - 4);
+        }
+    }
+
+    #[test]
+    fn test_wide_characters_never_split_when_shortened() {
+        let name = "日本語のファイル名がとても長い.txt";
+        let items = [file(name)];
+        let buf = draw(
+            30,
+            5,
+            &items,
+            None,
+            &counts_of(name, " ⏪3"),
+            DisplayMode::TimestampOnly,
+        );
+        let row = inner_row(&buf);
+        assert!(row.ends_with("… ⏪3"), "{row}");
+        assert!(row_width(&items[0], 30, DisplayMode::TimestampOnly, " ⏪3") <= 30 - 4);
+        assert!(row.contains("日本語"), "{row}");
+        assert!(!row.contains('\u{FFFD}'), "{row}");
+    }
+
+    #[test]
+    fn test_wide_prefix_leaves_out_character_that_does_not_fit() {
+        // Available 30 - 4 = 26; the icon (5 columns) and count (4) leave 17 for the prefix
+        // and "…", so 8 wide characters (16 columns) fit and a ninth would need 18
+        let name = "日".repeat(20);
+        let items = [file(&name)];
+        let buf = draw(
+            30,
+            5,
+            &items,
+            None,
+            &counts_of(&name, " ⏪3"),
+            DisplayMode::Off,
+        );
+        assert!(
+            inner_row(&buf).ends_with(&format!("{}… ⏪3", "日".repeat(8))),
+            "{}",
+            inner_row(&buf)
+        );
+    }
+
+    #[test]
+    fn test_long_name_without_count_is_not_shortened() {
+        let name = "x".repeat(60);
+        let items = [file(&name)];
+        for mode in [DisplayMode::Off, DisplayMode::TimestampAndSize] {
+            let buf = draw(30, 5, &items, None, &HashMap::new(), mode);
+            assert!(!row_text(&buf, 1).contains('…'), "{}", row_text(&buf, 1));
+        }
+    }
+
+    #[test]
+    fn test_name_that_fits_with_count_is_unchanged() {
+        let items = [file("a.md")];
+        let buf = draw(
+            40,
+            5,
+            &items,
+            None,
+            &counts_of("a.md", " ⏪3"),
+            DisplayMode::TimestampOnly,
+        );
+        let row = row_text(&buf, 1);
+        assert!(row.contains("a.md ⏪3"), "{row}");
+        assert!(!row.contains('…'), "{row}");
+        assert!(row.contains("2025-01-15"), "{row}");
+    }
+
+    #[test]
+    fn test_panel_too_narrow_for_ellipsis_does_not_panic() {
+        let name = "n".repeat(40);
+        let items = [file(&name)];
+        for width in [0, 1, 6, 7, 8, 9, 10] {
+            for mode in [DisplayMode::Off, DisplayMode::TimestampAndSize] {
+                draw(width, 5, &items, None, &counts_of(&name, " ⏪12"), mode);
+            }
+        }
+    }
+
+    #[test]
+    fn test_name_filling_the_row_exactly_is_not_shortened() {
+        // Rows get panel width - 4; the icon is 5 columns and the count 4
+        let name = "x".repeat(26 - 5 - 4);
+        let items = [file(&name)];
+        let buf = draw(
+            30,
+            5,
+            &items,
+            None,
+            &counts_of(&name, " ⏪3"),
+            DisplayMode::Off,
+        );
+        let row = inner_row(&buf);
+        assert!(!row.contains('…'), "{row}");
+        assert!(row.ends_with(&format!("{name} ⏪3")), "{row}");
+    }
+
+    #[test]
+    fn test_name_one_column_too_wide_is_shortened_to_the_row() {
+        let name = "x".repeat(26 - 5 - 4 + 1);
+        let items = [file(&name)];
+        let buf = draw(
+            30,
+            5,
+            &items,
+            None,
+            &counts_of(&name, " ⏪3"),
+            DisplayMode::Off,
+        );
+        let row = inner_row(&buf);
+        assert!(row.ends_with("… ⏪3"), "{row}");
+        // Highlight marker (2) plus the row
+        assert!(row.width() <= 2 + 26, "{row}");
+        assert!(
+            row.contains(&format!("{}…", "x".repeat(26 - 5 - 4 - 1))),
+            "{row}"
+        );
     }
 }

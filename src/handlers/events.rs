@@ -219,6 +219,9 @@ pub fn handle_cache_invalidation(app: &mut App, invalidation: CacheInvalidation)
                     .clear_need_path(&folder_id, file_path.trim_end_matches('/'));
             }
             app.note_need_list_changed(&folder_id);
+            if !failed {
+                app.note_versions_changed(&folder_id, std::time::Instant::now());
+            }
 
             // A finished download leaves the local copy matching the global one, so show it
             // synced now; the Browse refresh after LocalIndexUpdated confirms it. No FileInfo
@@ -874,6 +877,7 @@ mod tests {
             direct_states: Default::default(),
             ignored_exists: HashMap::new(),
             translated_base_path: format!("/data/{}/{}", folder, prefix.trim_end_matches('/')),
+            deleted_rows: Default::default(),
         }
     }
 
@@ -3455,6 +3459,7 @@ mod tests {
             rendered_rows: None,
             scroll_offset: 5,
             raw_view: false,
+            versions: None,
         });
     }
 
@@ -3545,6 +3550,7 @@ mod tests {
             rendered_rows: None,
             scroll_offset: 7,
             raw_view: true,
+            versions: None,
         });
     }
 
@@ -5797,6 +5803,7 @@ mod tests {
             rendered_rows: None,
             scroll_offset: 0,
             raw_view: false,
+            versions: None,
         });
         (app, dir)
     }

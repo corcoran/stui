@@ -373,6 +373,8 @@ impl App {
                 .folders_state_selection
                 .and_then(|selected| self.model.syncthing.folders.get(selected))
                 .map(|folder| folder.id.clone())
+        } else if self.selected_deleted_row().is_some() {
+            self.deleted_row_host_path()
         } else {
             self.selected_host_path()
         };

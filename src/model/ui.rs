@@ -8,7 +8,7 @@ use std::time::Instant;
 use super::types::{
     ConfirmAction, FileInfoPopupState, FolderGroupMenuState, FolderHistoryModal,
     FolderTypeSelectionState, GroupNameInputState, OutOfSyncFilterState, PatternSelectionState,
-    SystemLogState, VersioningFormState, VersioningMenuState, VimCommandState,
+    SystemLogState, VersioningFormState, VersioningMenuState, VersionsFilterState, VimCommandState,
 };
 use crate::{DisplayMode, SortMode};
 
@@ -120,6 +120,9 @@ pub struct UiModel {
     /// Out-of-sync filter state (hierarchical breadcrumb filter)
     pub out_of_sync_filter: Option<OutOfSyncFilterState>,
 
+    /// Versions filter (`v` in the breadcrumbs)
+    pub versions_filter: Option<VersionsFilterState>,
+
     /// Folder update history modal state
     pub folder_history_modal: Option<FolderHistoryModal>,
 
@@ -175,6 +178,7 @@ impl UiModel {
             search_query: String::new(),
             search_origin_level: None,
             out_of_sync_filter: None,
+            versions_filter: None,
             folder_history_modal: None,
             system_log: None,
             system_log_generation: 0,

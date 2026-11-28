@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### ✨ New Features
 
 - **Versioning settings**: Press `v` in the folder list to set a folder's versioning to Off, Trash can, Simple or Staggered, with that type's limits. The form shows where the versions are stored on this machine
+- **Saved versions in the breadcrumbs**: Files with saved versions show ` ⏪N` after their name. Press `v` to show only versioned files, their directories and 👻 rows for files that exist only as saved versions
+- **Version list in the preview**: The preview lists a file's saved versions under its metadata. `]` steps down to the next older version and `[` up to the next newer one, wrapping at both ends, and the preview shows their contents
 - **Versioning in the status bar**: The folder list's status bar shows the selected folder's versioning, such as "Simple, keep 5"
 
 ### 🔄 Changed

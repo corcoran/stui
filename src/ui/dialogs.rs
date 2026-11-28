@@ -367,10 +367,25 @@ pub fn render_file_info(
         ])
         .split(popup_area);
 
-    // Render metadata column
+    // Render metadata column, with the version list below it when the file has versions
+    let mut metadata_area = columns[0];
+    let mut versions_area = None;
+    if let Some(versions) = &state.versions {
+        let rows = versions.entries.len() + usize::from(versions.has_current);
+        let wanted = (rows + 3).min(metadata_area.height as usize / 2) as u16;
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(0), Constraint::Length(wanted)])
+            .split(metadata_area);
+        metadata_area = split[0];
+        versions_area = Some(split[1]);
+    }
+    if let Some(area) = versions_area {
+        render_versions_block(f, area, state);
+    }
     render_metadata_column(
         f,
-        columns[0],
+        metadata_area,
         state,
         devices,
         my_device_id,
@@ -381,6 +396,69 @@ pub fn render_file_info(
 
     // Render preview column
     render_preview_column(f, columns[1], state, image_font_size, image_state_map);
+}
+
+/// The preview title prefix of the selected saved version; empty on Current.
+fn version_prefix(state: &FileInfoPopupState) -> String {
+    let Some(versions) = &state.versions else {
+        return String::new();
+    };
+    match (versions.selected, versions.selected_version()) {
+        (Some(index), Some(version)) => crate::logic::versions::version_title(
+            index,
+            versions.entries.len(),
+            version,
+            versions.trash_can,
+            chrono::Local::now(),
+        ),
+        _ => String::new(),
+    }
+}
+
+/// The `Versions (N)` block: `Current` (when the file exists) and the saved versions, windowed
+/// so the selected row stays visible.
+fn render_versions_block(f: &mut Frame, area: Rect, state: &FileInfoPopupState) {
+    let Some(versions) = &state.versions else {
+        return;
+    };
+    let now = chrono::Local::now();
+    let marker = |selected: bool| if selected { "▸ " } else { "  " };
+    let mut rows: Vec<Line> = Vec::new();
+    if versions.has_current {
+        rows.push(Line::from(format!(
+            "{}{:<16}{:>8}",
+            marker(versions.selected.is_none()),
+            "Current",
+            utils::format_bytes(state.browse_item.size)
+        )));
+    }
+    for (i, version) in versions.entries.iter().enumerate() {
+        rows.push(Line::from(format!(
+            "{}{:<16}{:>8}",
+            marker(versions.selected == Some(i)),
+            crate::logic::versions::list_time(&version.version_time, now),
+            utils::format_bytes(version.size)
+        )));
+    }
+    let selected_row = match versions.selected {
+        Some(i) => i + usize::from(versions.has_current),
+        None => 0,
+    };
+    let inner_height = area.height.saturating_sub(2).max(1) as usize;
+    let offset = (selected_row + 1).saturating_sub(inner_height);
+    let visible: Vec<Line> = rows.into_iter().skip(offset).take(inner_height).collect();
+
+    let paragraph = Paragraph::new(visible)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .padding(Padding::horizontal(1))
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(format!("Versions ({})", versions.entries.len()))
+                .title_bottom("[ ] newer/older"),
+        )
+        .style(Style::default().fg(Color::White));
+    f.render_widget(paragraph, area);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -395,6 +473,7 @@ fn render_metadata_column(
     vim_mode: bool,
 ) {
     let mut lines = vec![];
+    let deleted = state.versions.as_ref().is_some_and(|v| !v.has_current);
 
     // Name
     lines.push(Line::from(vec![
@@ -432,7 +511,7 @@ fn render_metadata_column(
         && let Some(
             crate::ImagePreviewState::Ready { metadata, .. }
             | crate::ImagePreviewState::Failed { metadata },
-        ) = image_state_map.get(&state.file_path)
+        ) = image_state_map.get(&state.image_key())
         && let Some((width, height)) = metadata.dimensions
     {
         lines.push(Line::from(vec![
@@ -546,7 +625,11 @@ fn render_metadata_column(
         }
     } else {
         lines.push(Line::from(Span::styled(
-            "API details not available",
+            if deleted {
+                "Deleted; only saved versions remain"
+            } else {
+                "API details not available"
+            },
             Style::default().fg(Color::Gray),
         )));
     }
@@ -580,10 +663,11 @@ fn render_metadata_column(
                 .padding(Padding::horizontal(1))
                 .border_style(Style::default().fg(Color::Cyan))
                 .title("Metadata")
-                .title_bottom(if vim_mode {
-                    "J/K: next/prev · o: open"
-                } else {
-                    "Shift+↑↓: next/prev · o: open"
+                .title_bottom(match (vim_mode, deleted) {
+                    (true, false) => "J/K: next/prev · o: open",
+                    (false, false) => "Shift+↑↓: next/prev · o: open",
+                    (true, true) => "J/K: next/prev",
+                    (false, true) => "Shift+↑↓: next/prev",
                 }),
         )
         .style(Style::default().fg(Color::White))
@@ -599,9 +683,10 @@ fn render_preview_column(
     image_font_size: Option<(u16, u16)>,
     image_state_map: &mut std::collections::HashMap<String, crate::ImagePreviewState>,
 ) {
+    let prefix = version_prefix(state);
     // Check if this is an image with an image state
     if state.is_image {
-        if let Some(image_state) = image_state_map.get(&state.file_path) {
+        if let Some(image_state) = image_state_map.get(&state.image_key()) {
             match image_state {
                 ImagePreviewState::Loading => {
                     // Show loading message
@@ -611,7 +696,7 @@ fn render_preview_column(
                                 .borders(Borders::ALL)
                                 .padding(Padding::horizontal(1))
                                 .border_style(Style::default().fg(Color::Cyan))
-                                .title("Preview"),
+                                .title(format!("{prefix}Preview")),
                         )
                         .style(Style::default().fg(Color::Yellow));
                     f.render_widget(paragraph, area);
@@ -621,13 +706,13 @@ fn render_preview_column(
                     if let Some(&mut ImagePreviewState::Ready {
                         ref mut protocol,
                         ref metadata,
-                    }) = image_state_map.get_mut(&state.file_path)
+                    }) = image_state_map.get_mut(&state.image_key())
                     {
                         // Create bordered block with dimensions in title
                         let title = if let Some((w, h)) = metadata.dimensions {
-                            format!("Preview (Image | {}x{})", w, h)
+                            format!("{prefix}Preview (Image | {}x{})", w, h)
                         } else {
-                            "Preview (Image)".to_string()
+                            format!("{prefix}Preview (Image)")
                         };
 
                         let block = Block::default()
@@ -677,7 +762,7 @@ fn render_preview_column(
                 }
                 ImagePreviewState::Failed { metadata } => {
                     // Show image &metadata as fallback
-                    render_image_metadata(f, area, metadata);
+                    render_image_metadata(f, area, metadata, &prefix);
                 }
             }
         } else {
@@ -688,7 +773,7 @@ fn render_preview_column(
                         .borders(Borders::ALL)
                         .padding(Padding::horizontal(1))
                         .border_style(Style::default().fg(Color::Cyan))
-                        .title("Preview"),
+                        .title(format!("{prefix}Preview")),
                 )
                 .style(Style::default().fg(Color::Yellow));
             f.render_widget(paragraph, area);
@@ -783,6 +868,7 @@ fn render_preview_column(
                 None => format!("Preview ({})", scroll_keys),
             },
         };
+        let title = format!("{prefix}{title}");
 
         // Spans patch over this base style, so the art's own colors still win
         let base_style = if is_ansi_art {
@@ -830,7 +916,7 @@ fn render_preview_column(
     }
 }
 
-fn render_image_metadata(f: &mut Frame, area: Rect, metadata: &crate::ImageMetadata) {
+fn render_image_metadata(f: &mut Frame, area: Rect, metadata: &crate::ImageMetadata, prefix: &str) {
     let mut lines = vec![
         Line::from(Span::styled(
             "Image preview unavailable",
@@ -871,7 +957,7 @@ fn render_image_metadata(f: &mut Frame, area: Rect, metadata: &crate::ImageMetad
                 .borders(Borders::ALL)
                 .padding(Padding::horizontal(1))
                 .border_style(Style::default().fg(Color::Cyan))
-                .title("Preview (Metadata Only)"),
+                .title(format!("{prefix}Preview (Metadata Only)")),
         )
         .style(Style::default().fg(Color::White));
 
@@ -1051,6 +1137,7 @@ mod tests {
             rendered_rows: None,
             scroll_offset: 0,
             raw_view,
+            versions: None,
         }
     }
 
@@ -1742,5 +1829,159 @@ mod tests {
         state.file_content = Err("missing".to_string());
         let rows = render_rows(&mut state, 120, 8);
         assert!(!rows[0].contains("r: "), "{}", rows[0]);
+    }
+
+    // ========================================
+    // VERSION LIST
+    // ========================================
+
+    fn version(day: u32, size: u64) -> crate::api::FileVersion {
+        let time = format!("2026-11-{day:02}T09:12:00+00:00");
+        crate::api::FileVersion {
+            version_time: time.clone(),
+            mod_time: time,
+            size,
+        }
+    }
+
+    fn with_versions(n: usize, selected: Option<usize>, trash_can: bool) -> FileInfoPopupState {
+        let mut state = popup("a.txt", "hello", false);
+        state.versions = Some(crate::model::types::PreviewVersions {
+            entries: (0..n)
+                .map(|i| version(28 - (i as u32 % 28), i as u64))
+                .collect(),
+            has_current: true,
+            selected,
+            location: crate::logic::versioning::VersionsLocation {
+                container: "/c".to_string(),
+                host: None,
+            },
+            trash_can,
+        });
+        state
+    }
+
+    fn listed(raw: &str) -> String {
+        crate::logic::versions::list_time(raw, chrono::Local::now())
+    }
+
+    #[test]
+    fn test_versions_block_lists_current_and_versions() {
+        let mut state = with_versions(2, Some(0), false);
+        let text = render_popup_rows(&mut state, false, 120, 40).join("\n");
+        assert!(text.contains("Versions (2)"));
+        assert!(text.contains("Current"));
+        assert!(text.contains("[ ] newer/older"));
+        let first = listed(&state.versions.as_ref().unwrap().entries[0].version_time);
+        assert!(text.contains(&format!("▸ {first}")), "{text}");
+    }
+
+    #[test]
+    fn test_versions_block_current_row_shows_size() {
+        let mut state = with_versions(2, Some(0), false);
+        state.browse_item.size = 2150;
+        let text = render_popup_rows(&mut state, false, 120, 40).join("\n");
+        let expected = format!("  {:<16}{:>8}", "Current", "2.10 KB");
+        assert!(text.contains(&expected), "{text}");
+    }
+
+    #[test]
+    fn test_deleted_file_preview_text_and_hint() {
+        for vim in [false, true] {
+            let mut state = with_versions(2, Some(0), false);
+            state.versions.as_mut().unwrap().has_current = false;
+            let text = render_popup_rows(&mut state, vim, 120, 40).join("\n");
+            assert!(text.contains("Deleted; only saved versions"), "{text}");
+            assert!(!text.contains("API details not available"), "{text}");
+            assert!(!text.contains("o: open"), "{text}");
+            assert!(text.contains("next/prev"), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_live_file_hint_keeps_open() {
+        let mut state = with_versions(2, Some(0), false);
+        let text = render_popup_rows(&mut state, false, 120, 40).join("\n");
+        assert!(text.contains("o: open"), "{text}");
+    }
+
+    #[test]
+    fn test_versions_block_absent_without_versions() {
+        let mut state = popup("a.txt", "hello", false);
+        let text = render_popup_rows(&mut state, false, 120, 40).join("\n");
+        assert!(!text.contains("Versions ("));
+        assert!(!text.contains("newer/older"));
+    }
+
+    #[test]
+    fn test_versions_block_scrolls_to_selection() {
+        let mut state = with_versions(40, Some(30), false);
+        let text = render_popup_rows(&mut state, false, 120, 20).join("\n");
+        let entry = &state.versions.as_ref().unwrap().entries[30];
+        let row = format!("▸ {:<16}", listed(&entry.version_time));
+        assert!(text.contains(&row), "{text}");
+    }
+
+    #[test]
+    fn test_title_prefix_on_version() {
+        let mut state = with_versions(2, Some(0), false);
+        let text = render_popup_rows(&mut state, false, 160, 40).join("\n");
+        assert!(text.contains("Version 1 of 2 · saved"), "{text}");
+        assert!(text.contains("modified"));
+    }
+
+    #[test]
+    fn test_no_title_prefix_on_current() {
+        let mut state = with_versions(2, None, false);
+        let text = render_popup_rows(&mut state, false, 160, 40).join("\n");
+        assert!(!text.contains("Version 1 of 2"));
+    }
+
+    #[test]
+    fn test_trash_can_title_has_no_modified() {
+        let mut state = with_versions(2, Some(1), true);
+        let text = render_popup_rows(&mut state, false, 160, 40).join("\n");
+        assert!(text.contains("Version 2 of 2 · saved"), "{text}");
+        assert!(!text.contains("modified"));
+    }
+
+    #[test]
+    fn test_small_terminal_does_not_panic() {
+        let mut state = with_versions(40, Some(39), false);
+        render_popup_rows(&mut state, false, 30, 10);
+        let mut state = with_versions(40, None, false);
+        render_popup_rows(&mut state, false, 30, 10);
+    }
+
+    #[test]
+    fn test_title_prefix_on_failed_image_version() {
+        let mut state = with_versions(2, Some(0), false);
+        state.is_image = true;
+        let mut images = std::collections::HashMap::new();
+        images.insert(
+            state.image_key(),
+            crate::ImagePreviewState::Failed {
+                metadata: crate::ImageMetadata {
+                    dimensions: None,
+                    format: None,
+                    file_size: 0,
+                },
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let icons = IconRenderer::new(
+            crate::ui::icons::IconMode::Emoji,
+            crate::ui::icons::IconTheme::default(),
+        );
+        terminal
+            .draw(|f| render_file_info(f, &mut state, &[], None, &icons, None, &mut images, false))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let text: String = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect();
+        assert!(text.contains("Version 1 of 2 · saved"), "{text}");
+        assert!(text.contains("Metadata Only"));
     }
 }

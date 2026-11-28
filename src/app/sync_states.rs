@@ -267,13 +267,19 @@ impl App {
             return;
         };
         let folder_id = level.folder_id.clone();
-        let paths = logic::sync_states::file_info_paths_to_request(
+        let mut paths = logic::sync_states::file_info_paths_to_request(
             level.display_items(),
             &level.file_sync_states,
             level.prefix.as_deref(),
             level.selected_index,
             cap,
         );
+        paths.retain(|path| {
+            let name = path
+                .strip_prefix(level.prefix.as_deref().unwrap_or(""))
+                .unwrap_or(path);
+            !level.deleted_rows.contains(name)
+        });
 
         let mut queued = 0;
         for file_path in paths {
@@ -425,10 +431,13 @@ impl App {
             .items
             .iter()
             .filter(|item| {
-                // Skip if already have sync state
+                // Skip if already have sync state, or the row is only saved versions
                 if self.model.navigation.breadcrumb_trail[level_idx]
                     .file_sync_states
                     .contains_key(&item.name)
+                    || self.model.navigation.breadcrumb_trail[level_idx]
+                        .deleted_rows
+                        .contains(&item.name)
                 {
                     return false;
                 }
@@ -521,19 +530,11 @@ impl App {
             return;
         }
 
-        // Get the currently selected/hovered item
-        let selected_idx = self.model.navigation.breadcrumb_trail[level_idx].selected_index;
-        if selected_idx.is_none() {
-            return;
-        }
-
-        let selected_item = if let Some(item) = self.model.navigation.breadcrumb_trail[level_idx]
-            .items
-            .get(selected_idx.unwrap())
-        {
-            item.clone()
-        } else {
-            return;
+        // Get the currently selected/hovered item (the row shown on screen)
+        let level = &self.model.navigation.breadcrumb_trail[level_idx];
+        let selected_item = match level.selected_item() {
+            Some(item) if !level.deleted_rows.contains(&item.name) => item.clone(),
+            _ => return,
         };
 
         // Only process if it's a directory
@@ -733,9 +734,9 @@ impl App {
                 }
 
                 // Check if we already have this directory's state
-                !self.model.navigation.breadcrumb_trail[level_idx]
-                    .file_sync_states
-                    .contains_key(&item.name)
+                let level = &self.model.navigation.breadcrumb_trail[level_idx];
+                !level.file_sync_states.contains_key(&item.name)
+                    && !level.deleted_rows.contains(&item.name)
             })
             .take(max_concurrent)
             .map(|item| item.name.clone())
@@ -786,12 +787,13 @@ impl App {
         }
 
         let level_idx = self.model.navigation.focus_level - 1;
-        if let Some(level) = self.model.navigation.breadcrumb_trail.get_mut(level_idx)
-            && let Some(selected_idx) = level.selected_index
-            && let Some(item) = level.items.get(selected_idx)
+        if let Some(level) = self.model.navigation.breadcrumb_trail.get(level_idx)
+            && let Some(item) = level.selected_item()
         {
-            // Check if we already have the sync state cached
-            if level.file_sync_states.contains_key(&item.name) {
+            // Check if we already have the sync state cached, or the row is only saved versions
+            if level.file_sync_states.contains_key(&item.name)
+                || level.deleted_rows.contains(&item.name)
+            {
                 return;
             }
 
@@ -859,5 +861,100 @@ impl App {
                 level.ignored_exists.remove(file_name);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::services::api::ApiRequest;
+    use crate::test_support::{create_test_app_with_api_rx, file_item, view_folder_root};
+    use std::collections::HashSet;
+
+    fn requested(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApiRequest>) -> HashSet<String> {
+        let mut out = HashSet::new();
+        while let Ok(req) = rx.try_recv() {
+            if let ApiRequest::GetFileInfo { file_path, .. } = req {
+                out.insert(file_path);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_no_file_info_for_deleted_rows() {
+        let (mut app, mut rx) = create_test_app_with_api_rx();
+        view_folder_root(&mut app, "f", vec![file_item("a")]);
+        let level = &mut app.model.navigation.breadcrumb_trail[0];
+        level.file_sync_states.clear();
+        level.filtered_items = Some(vec![file_item("gone"), file_item("b")]);
+        level.deleted_rows.insert("gone".to_string());
+        app.request_level_file_info(0, 20, crate::services::api::Priority::High);
+        assert_eq!(requested(&mut rx), HashSet::from(["b".to_string()]));
+    }
+
+    #[test]
+    fn test_selected_state_fetch_uses_displayed_row() {
+        let (mut app, mut rx) = create_test_app_with_api_rx();
+        view_folder_root(&mut app, "f", vec![file_item("a"), file_item("b")]);
+        let level = &mut app.model.navigation.breadcrumb_trail[0];
+        level.file_sync_states.clear();
+        level.filtered_items = Some(vec![file_item("b")]);
+        level.selected_index = Some(0);
+        app.fetch_selected_item_sync_state();
+        assert_eq!(requested(&mut rx), HashSet::from(["b".to_string()]));
+    }
+
+    #[test]
+    fn test_selected_state_fetch_skips_deleted_row() {
+        let (mut app, mut rx) = create_test_app_with_api_rx();
+        view_folder_root(&mut app, "f", vec![file_item("a")]);
+        let level = &mut app.model.navigation.breadcrumb_trail[0];
+        level.file_sync_states.clear();
+        level.filtered_items = Some(vec![file_item("gone")]);
+        level.deleted_rows.insert("gone".to_string());
+        level.selected_index = Some(0);
+        app.fetch_selected_item_sync_state();
+        assert!(requested(&mut rx).is_empty());
+    }
+
+    fn browsed(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ApiRequest>) -> HashSet<String> {
+        let mut out = HashSet::new();
+        while let Ok(req) = rx.try_recv() {
+            if let ApiRequest::BrowseFolder {
+                prefix: Some(prefix),
+                ..
+            } = req
+            {
+                out.insert(prefix);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_prefetch_uses_displayed_row() {
+        use crate::test_support::dir_item;
+        let (mut app, mut rx) = create_test_app_with_api_rx();
+        view_folder_root(&mut app, "f", vec![dir_item("a"), dir_item("b")]);
+        app.model.navigation.focus_level = 1;
+        let level = &mut app.model.navigation.breadcrumb_trail[0];
+        level.filtered_items = Some(vec![dir_item("b")]);
+        level.selected_index = Some(0);
+        app.prefetch_hovered_subdirectories(10, 15);
+        assert_eq!(browsed(&mut rx), HashSet::from(["b/".to_string()]));
+    }
+
+    #[test]
+    fn test_prefetch_skips_deleted_row() {
+        use crate::test_support::dir_item;
+        let (mut app, mut rx) = create_test_app_with_api_rx();
+        view_folder_root(&mut app, "f", vec![dir_item("a")]);
+        app.model.navigation.focus_level = 1;
+        let level = &mut app.model.navigation.breadcrumb_trail[0];
+        level.filtered_items = Some(vec![dir_item("gone")]);
+        level.deleted_rows.insert("gone".to_string());
+        level.selected_index = Some(0);
+        app.prefetch_hovered_subdirectories(10, 15);
+        assert!(browsed(&mut rx).is_empty());
     }
 }

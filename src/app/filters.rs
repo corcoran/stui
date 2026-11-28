@@ -17,7 +17,7 @@ impl App {
     // ============================================================================
 
     /// Restore selection in filtered items by name, or default to first item
-    fn restore_selection_in_filtered_items(
+    pub(crate) fn restore_selection_in_filtered_items(
         level: &mut model::BreadcrumbLevel,
         selected_name: Option<String>,
     ) {
@@ -218,6 +218,9 @@ impl App {
         if self.model.ui.out_of_sync_filter.is_some() {
             self.clear_out_of_sync_filter(true, Some("Filter cleared - search active"));
         }
+        if self.model.ui.versions_filter.is_some() {
+            self.clear_versions_filter(true, Some("Versions filter cleared - search active"));
+        }
         self.cancel_pending_toggle();
 
         // Activate search mode
@@ -333,7 +336,7 @@ impl App {
     }
 
     /// Drop a filter toggle still waiting for page 1. Returns whether one was pending.
-    fn cancel_pending_toggle(&mut self) -> bool {
+    pub(crate) fn cancel_pending_toggle(&mut self) -> bool {
         let mut cancelled = false;
         for paging in self.model.syncthing.need_paging.values_mut() {
             cancelled |= std::mem::take(&mut paging.pending_toggle);
@@ -909,6 +912,9 @@ impl App {
         // Clear search if active (mutual exclusion)
         if !self.model.ui.search_query.is_empty() || self.model.ui.search_mode {
             self.clear_search(Some("Search cleared - filter active"));
+        }
+        if self.model.ui.versions_filter.is_some() {
+            self.clear_versions_filter(true, Some("Versions filter cleared - filter active"));
         }
 
         // Toggle the filter

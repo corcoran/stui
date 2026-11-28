@@ -59,6 +59,29 @@ impl App {
             change
         ));
         let _ = self.cache.save_folders(&folders);
+        let held: Vec<String> = self.model.syncthing.versions.keys().cloned().collect();
+        for id in held {
+            let old = self.model.syncthing.folders.iter().find(|f| f.id == id);
+            match folders.iter().find(|f| f.id == id) {
+                Some(new) if logic::versions::listable(new) => {
+                    if old.is_none_or(|o| o.versioning != new.versioning) {
+                        self.request_folder_versions(&id);
+                    }
+                }
+                _ => {
+                    self.model.syncthing.versions.remove(&id);
+                    if self
+                        .model
+                        .ui
+                        .versions_filter
+                        .as_ref()
+                        .is_some_and(|f| f.folder_id == id)
+                    {
+                        self.clear_versions_filter(true, None);
+                    }
+                }
+            }
+        }
         self.model.set_folders(folders);
         match change {
             logic::folder::PaneChange::Keep => {}
@@ -66,11 +89,19 @@ impl App {
                 let _ = self.load_root_level(true).await;
             }
             logic::folder::PaneChange::LeaveFolder => {
+                if self.model.ui.versions_filter.is_some() {
+                    self.clear_versions_filter(false, None);
+                }
+                self.drop_folder_versions();
                 self.model.navigation.focus_level = 0;
                 self.model.navigation.breadcrumb_trail.clear();
                 let _ = self.load_root_level(true).await;
             }
             logic::folder::PaneChange::Clear => {
+                if self.model.ui.versions_filter.is_some() {
+                    self.clear_versions_filter(false, None);
+                }
+                self.drop_folder_versions();
                 self.model.navigation.focus_level = 0;
                 self.model.navigation.breadcrumb_trail.clear();
             }
@@ -202,6 +233,7 @@ impl App {
                 items,
                 selected_index: None, // sort_current_level will set selection
                 translated_base_path,
+                deleted_rows: Default::default(),
                 file_sync_states,
                 direct_states,
                 ignored_exists,
@@ -216,6 +248,7 @@ impl App {
                 self.model.navigation.focus_level = 1;
                 self.pending_preview_need = None;
                 self.ensure_need_index(&folder.id);
+                self.start_folder_versions(&folder.id);
             }
 
             // Apply initial sorting
@@ -449,6 +482,7 @@ impl App {
                     items,
                     selected_index: None, // sort_current_level will set selection
                     translated_base_path,
+                    deleted_rows: Default::default(),
                     file_sync_states,
                     direct_states,
                     ignored_exists,
@@ -468,6 +502,9 @@ impl App {
             // Apply out-of-sync filter if active
             if self.model.ui.out_of_sync_filter.is_some() {
                 self.apply_out_of_sync_filter();
+            }
+            if self.model.ui.versions_filter.is_some() {
+                self.apply_versions_filter();
             }
 
             self.request_level_file_info(
@@ -613,6 +650,7 @@ impl App {
                 items,
                 selected_index: None,
                 translated_base_path: folder_path,
+                deleted_rows: Default::default(),
                 file_sync_states,
                 direct_states,
                 ignored_exists,
@@ -620,6 +658,15 @@ impl App {
             });
 
         self.model.navigation.focus_level = 1;
+        if let Some(id) = self
+            .model
+            .navigation
+            .breadcrumb_trail
+            .first()
+            .map(|l| l.folder_id.clone())
+        {
+            self.start_folder_versions(&id);
+        }
 
         // Apply initial sorting
         self.sort_current_level();
@@ -632,6 +679,9 @@ impl App {
         // Apply out-of-sync filter if active
         if self.model.ui.out_of_sync_filter.is_some() {
             self.apply_out_of_sync_filter();
+        }
+        if self.model.ui.versions_filter.is_some() {
+            self.apply_versions_filter();
         }
 
         self.request_level_file_info(
@@ -696,7 +746,12 @@ impl App {
                 self.clear_out_of_sync_filter(false, None); // Don't preserve (leaving breadcrumbs), no toast
             }
 
+            if self.model.ui.versions_filter.is_some() {
+                self.clear_versions_filter(false, None);
+            }
+
             self.model.navigation.focus_level = 0;
+            self.drop_folder_versions();
         }
     }
 

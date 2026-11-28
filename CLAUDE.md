@@ -377,6 +377,7 @@ Display visual indicators for file/folder states following `<file|dir><status>` 
 - `📄⛅` / `📁⛅` Remote-only
 - `📄💻` / `📁💻` Local-only
 - `📄❗` / `📁❗` Out-of-sync OR Ignored (exists on disk)
+- `📄👻` / `📁👻` Exists only as saved versions (deleted from disk, shown by the versions filter)
 - `📄⏸` / `📁⏸` Paused
 - `📄🚫` / `📁🚫` Ignored (deleted from disk)
 - `📄🔄` / `📁🔄` Syncing (actively downloading/uploading)
@@ -391,6 +392,7 @@ Display visual indicators for file/folder states following `<file|dir><status>` 
   - **CSV/TSV files**: Drawn as a table fitted to the pane by `logic::csv` and cut off at the pane edge (never wrapped) when it is still too wide with every column at 3; `r` toggles the raw source. `logic::file::RenderedView` names the formatted types and `logic::formatted::render` dispatches; JSON, CSV and TSV over `MAX_FORMATTED_BYTES` (2 MB) show raw under a notice
   - **Archives**: zip-family files, tar and tar.gz list as a summary line plus date, size and path per entry (`logic::archive`). `archive_kind` detects them from the first 8 KB, not the extension, and runs before the 20 MB size check. Entries sort by path components. Zips list from the central directory only and show the first 10,000 rows (totals cover all entries). Tarballs stop at 10,000 entries or 64 MB read (tar.gz also 8 times that unpacked) and say so. A rendered-format name (`.json`, `.csv`) never turns an archive listing into a rendered view. The listing is `FileInfoPopupState.archive`; `r` does nothing for it
   - **gzip**: a gzip that `archive_kind` doesn't call a tarball (`logic::gzip::is_plain_gzip`) is decompressed by `logic::gzip::gunzip_limited` (every member, first `MAX_GUNZIP_BYTES` = 20 MB of output, a damaged stream keeps what decoded) after the archive check and before the 20 MB size check, then decoded under its name without `.gz` (`inner_name`). `FileInfoPopupState.gzip` (`GzipNote`) holds that name and the truncated/incomplete flags; `FileInfoPopupState::view_path` returns it, so the rendered view and `r` follow the inner file. Titles read `Preview (gzip · JSON, r: raw | …)`
+  - **Versions**: a `Versions (N)` list under the metadata (`Current` first, then newest to oldest). `]` selects the next older entry (down the list) and `[` the next newer (up), both wrapping at the ends (`App::step_preview_version`); the version's contents show under the title prefix `Version i of n · saved … · modified … · `; the version is read from the folder's version store by host path (`path_map`), so an unmapped store shows a message instead
   - **Stepping**: `Shift+↑/↓` (or `K`/`J` in vim mode) previews the previous/next file, skipping directories
   - **Open**: `o` opens the previewed file like `o` in the file list; the preview reloads after an editor returns
   - **ANSI art files**: Detected by extension (`.ans`/`.asc`/`.nfo`/`.diz`; an `.nfo`/`.diz` that is valid UTF-8 with a multi-byte character or starts with `<` is plain text), a character-art SAUCE record or content; CP437 or ISO-8859-1 (Amiga), drawn at the SAUCE canvas width (80 without one) and cut off at the pane edge, never wrapped; SGR colors in the CGA palette on black
@@ -414,6 +416,7 @@ Display visual indicators for file/folder states following `<file|dir><status>` 
 - `S`: Toggle reverse sort order
 - `t`: Toggle info display (Off → TimestampOnly → TimestampAndSize → Off)
 - `p`: Pause/resume folder (folder view only, with confirmation)
+- `v` (breadcrumb view): **Versions filter** - only files with saved versions, their directories and `👻` rows for files that exist only as saved versions; counts show as ` ⏪N` after names whatever the filter. Warns for Off and External versioning and for paused folders. Mutually exclusive with search and the out-of-sync filter. On a deleted row `d`, `i`, `I`, `o`, `u` warn, `c` copies the version's path, `Enter`/`?` preview the newest version. `v` in the folder view is the versioning menu
 - `u` (breadcrumb view): **Undelete** a file deleted locally in a Receive Only folder (shown 📄❌ "Deleted locally"); `u:Undelete` appears in the legend only for such a file
 - `u` (folder view): **Folder Update History** - Shows recent file updates for the selected folder with lazy-loading pagination
   - Loads files in batches of 100 as you scroll
@@ -470,6 +473,7 @@ CLI flags: `--debug`, `--vim`, `--config <path>`
 /rest/db/revert?folder=<id>                   # Revert receive-only folder
 /rest/db/localchanged?folder=<id>             # Get local changes (receive-only)
 /rest/db/need?folder=<id>                     # Get files needed from remote
+/rest/folder/versions?folder=<id>             # Saved versions by path (GET)
 /rest/stats/folder                            # Folder statistics (matches web GUI)
 /rest/events?since=<id>&timeout=60            # Event stream (long-polling)
 /rest/system/log[?since=<RFC 3339>]           # Last 1000 log lines (2.x: level names; 1.x: numbers)
@@ -560,6 +564,9 @@ Deadlines: a per-path change expires 30 s after its folder's rescan returns. A r
 `logic::display::level_item_display` draws every item: the pending change first, then Syncthing's state. A directory shows Syncing while a `Restoring` or `Reverting` change is below it.
 
 Cache: reads skip pending paths. Confirmed states and ItemFinished Synced are written through.
+
+### Saved Versions
+`model.syncthing.versions` holds the open folder's versions (path to list, from `/rest/folder/versions`; `{}` and `null` mean none) and is dropped on leaving the folder. It is refetched on opening the folder, on `v`, `VERSIONS_REFETCH_DELAY` (2 s) after the last successful ItemFinished, on leaving `cleaning`, when ConfigSaved changes the folder's versioning, on a missing version file, and on the first poll after a reconnect; one request in flight at a time. Deleted rows exist only in `BreadcrumbLevel.filtered_items`, named by `BreadcrumbLevel.deleted_rows`, never in `items`. Code that iterates `display_items()` must skip them for anything that needs the file on disk or in Syncthing's index (FileInfo, sync state, delete, ignore, open). Every browse reply of the folder rebuilds all levels' rows while the filter is on. A deleted path under an existing directory keeps that directory as a normal row.
 
 ### Terminal Requests
 Only `run_app` owns the terminal, so handlers push `model.ui.terminal_requests` (`TerminalRequest::Copy` for OSC 52, `RunInTerminal` for `o` in terminal mode) and `run_terminal_requests` carries them out before the next draw. `RunInTerminal` leaves the alternate screen and raw mode, waits for the program with `block_in_place` (keys are read inline in the loop, so nothing competes for input; background services keep running), then restores the screen whatever the outcome and reports through `handlers::terminal::handle_run_result`. `o` treats a file as text when `detect_encoding` decodes its first 8 KB (the preview's decision). `o` never opens a path that is not on disk, so an editor cannot create a file inside a synced folder.

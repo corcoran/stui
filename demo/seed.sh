@@ -200,6 +200,8 @@ seed_all() {
     api laptop PATCH /rest/config/folders/projects '{"group":"Work"}' >/dev/null
     api laptop PATCH /rest/config/folders/projects '{"versioning":{"type":"simple","params":{"keep":"5","cleanoutDays":"0"}}}' >/dev/null
 
+    seed_versions
+
     # limitBandwidthInLan is required: docker bridge peers count as LAN and are unthrottled otherwise.
     # Media trickles in slowly so syncing and remote-only states last through recording.
     api laptop PATCH /rest/config/options '{"maxRecvKbps":400,"limitBandwidthInLan":true}' >/dev/null
@@ -209,6 +211,37 @@ seed_all() {
     seed_media
     api nas POST "/rest/db/scan?folder=media" >/dev/null
     wait_for 120 "laptop media syncing" folder_state laptop media syncing
+}
+
+# seed_versions: saved versions on the laptop. Versions are made when a change from the NAS
+# replaces or removes a file there: index.md is edited twice (2 versions), ideas.md is deleted
+# (a file that exists only as saved versions). Needs the Projects versioning set above.
+seed_versions() {
+    local f="$NAS_DATA/Projects/website/index.md" n
+    for n in 1 2; do
+        echo "Edit $n: more notes about the site." >> "$f"
+        touch "$f"
+        api nas POST "/rest/db/scan?folder=projects" >/dev/null
+        wait_for 120 "laptop has index.md edit $n" file_synced website/index.md
+    done
+    rm -f "$NAS_DATA/Projects/notes/ideas.md"
+    api nas POST "/rest/db/scan?folder=projects" >/dev/null
+    wait_for 120 "laptop dropped ideas.md" \
+        bash -c "[ ! -e '$LAPTOP_DATA/Projects/notes/ideas.md' ]"
+    wait_for 60 "laptop has 2 versions of index.md" versions_saved
+}
+
+# file_synced PATH: the laptop's Projects copy matches the NAS's
+file_synced() {
+    local j
+    j="$(api laptop GET "/rest/db/file?folder=projects&file=$1")"
+    jq -e '.local.version == .global.version' <<<"$j" >/dev/null || return 1
+    [ "$(jq -r .global.size <<<"$j")" = "$(stat -c %s "$NAS_DATA/Projects/$1")" ]
+}
+
+versions_saved() {
+    api laptop GET "/rest/folder/versions?folder=projects" \
+        | jq -e '(.["website/index.md"] | length) == 2 and has("notes/ideas.md")' >/dev/null
 }
 
 # deploy_edit: a fresh NAS-side edit, so it tops the Projects update history

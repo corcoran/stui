@@ -84,6 +84,7 @@ enum StatusType {
     Error,
     Paused,
     LocallyDeleted,
+    VersionsOnly,
 }
 
 /// Icon renderer that handles both emoji and Nerd Font modes
@@ -154,7 +155,18 @@ impl IconRenderer {
             ItemDisplay::State(state) => self.item_with_sync_state(is_dir, state),
             ItemDisplay::Ignored { exists } => self.ignored_item(is_dir, exists),
             ItemDisplay::LocallyDeleted => self.locally_deleted_item(is_dir),
+            ItemDisplay::VersionsOnly => self.versions_only_item(is_dir),
         }
+    }
+
+    /// Render an item that exists only as saved versions
+    pub fn versions_only_item(&self, is_dir: bool) -> Vec<Span<'static>> {
+        let item_icon = if is_dir {
+            self.folder_icon()
+        } else {
+            self.file_icon()
+        };
+        vec![item_icon, self.status_icon(StatusType::VersionsOnly)]
     }
 
     /// Render an item deleted on this device in a Receive Only folder
@@ -270,6 +282,7 @@ impl IconRenderer {
             StatusType::Error => ("❌ ", "\u{F00D} ", self.theme.error_color),
             StatusType::Paused => ("⏸  ", "\u{F04C}  ", self.theme.paused_color),
             StatusType::LocallyDeleted => ("❌ ", "\u{F1F8} ", self.theme.error_color),
+            StatusType::VersionsOnly => ("👻 ", "\u{F014} ", self.theme.error_color),
         };
 
         let icon = match self.mode {
@@ -311,6 +324,11 @@ impl IconRenderer {
             IconMode::Emoji => "⏪",
             IconMode::NerdFont => "\u{F1DA}", // history icon
         }
+    }
+
+    /// Count of saved versions drawn after a file name
+    pub fn version_count(&self, n: usize) -> String {
+        format!(" {}{}", self.render_versioning(), n)
     }
 }
 
@@ -393,6 +411,22 @@ mod tests {
     }
 
     #[test]
+    fn test_versions_only_item_icons() {
+        use crate::logic::display::ItemDisplay;
+        let text = |r: &IconRenderer, is_dir: bool| -> String {
+            r.item_icon(is_dir, ItemDisplay::VersionsOnly)
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect()
+        };
+        let emoji = IconRenderer::new(IconMode::Emoji, IconTheme::default());
+        assert_eq!(text(&emoji, false), "📄👻 ");
+        assert_eq!(text(&emoji, true), "📁👻 ");
+        let nerd = IconRenderer::new(IconMode::NerdFont, IconTheme::default());
+        assert!(text(&nerd, false).contains('\u{F014}'));
+    }
+
+    #[test]
     fn test_versioning_icon() {
         use unicode_width::UnicodeWidthStr;
         let emoji = IconRenderer::new(IconMode::Emoji, IconTheme::default());
@@ -400,5 +434,13 @@ mod tests {
         assert_eq!(emoji.render_versioning().width(), 2);
         let nerd = IconRenderer::new(IconMode::NerdFont, IconTheme::default());
         assert_eq!(nerd.render_versioning(), "\u{F1DA}");
+    }
+
+    #[test]
+    fn test_version_count_text() {
+        let e = IconRenderer::new(IconMode::Emoji, IconTheme::default());
+        assert_eq!(e.version_count(3), " ⏪3");
+        let n = IconRenderer::new(IconMode::NerdFont, IconTheme::default());
+        assert_eq!(n.version_count(3), " \u{F1DA}3");
     }
 }

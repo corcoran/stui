@@ -297,6 +297,11 @@ pub fn handle_api_response(app: &mut App, response: ApiResponse) {
                     if is_current_level && app.model.ui.out_of_sync_filter.is_some() {
                         app.apply_out_of_sync_filter();
                     }
+                    // Every level's rows derive from its `items`, so any reply of the folder
+                    // can change them
+                    if is_same_folder && app.model.ui.versions_filter.is_some() {
+                        app.apply_versions_filter();
+                    }
 
                     // Request FileInfo for ALL items (no filtering, let API service deduplicate)
                     for item in &items {
@@ -716,6 +721,14 @@ pub fn handle_api_response(app: &mut App, response: ApiResponse) {
             // After the insert: re-derived states must see this status
             app.schedule_need_index(&folder_id, prev_state.as_deref(), &status);
 
+            // The versioner's cleanup removed versions
+            if prev_state.as_deref() == Some("cleaning")
+                && status.state != "cleaning"
+                && app.model.syncthing.versions.contains_key(&folder_id)
+            {
+                app.request_folder_versions(&folder_id);
+            }
+
             // After the insert: a restarted need-list walk is tagged with the new sequence
             app.maybe_restart_need_list(&folder_id);
         }
@@ -1075,6 +1088,36 @@ pub fn handle_api_response(app: &mut App, response: ApiResponse) {
         ApiResponse::SystemLogResult { generation, lines } => {
             if let Err(message) = app.apply_system_log(generation, lines) {
                 app.model.ui.show_warning(message);
+            }
+        }
+
+        ApiResponse::FolderVersions {
+            folder_id,
+            generation,
+            result,
+        } => {
+            use crate::api::VersionsError;
+            use crate::app::versions::FilterReply;
+            use crate::logic::versions;
+
+            let reply = app.apply_folder_versions(&folder_id, generation, result);
+            let label = versions::folder_label(&app.model.syncthing.folders, &folder_id);
+            match app.finish_versions_filter(&folder_id, &reply) {
+                Some(FilterReply::NoVersions) => app
+                    .model
+                    .ui
+                    .show_info(versions::no_versions_message(&label)),
+                Some(FilterReply::Failed(VersionsError::NoVersioner)) => app
+                    .model
+                    .ui
+                    .show_warning(versions::versioning_off_message(&label)),
+                Some(FilterReply::Failed(VersionsError::Paused)) => {
+                    app.model.ui.show_warning(versions::paused_message(&label))
+                }
+                Some(FilterReply::Failed(VersionsError::Failed(cause))) => {
+                    app.model.ui.show_error(versions::failed_message(&cause))
+                }
+                Some(FilterReply::On) | None => {}
             }
         }
 

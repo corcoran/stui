@@ -1042,18 +1042,18 @@ where
         }
 
         // Process image updates from background loading tasks (non-blocking)
-        while let Ok((file_path, image_state)) = app.image_update_rx.try_recv() {
+        while let Ok((image_key, image_state)) = app.image_update_rx.try_recv() {
             // Store image state in runtime map (ImagePreviewState is not Clone, so kept separate from Model)
-            app.image_state_map.insert(file_path.clone(), image_state);
+            app.image_state_map.insert(image_key.clone(), image_state);
 
-            // Update popup if it's still showing the same file
+            // Update popup if it's still showing the same file and version
             if let Some(ref mut popup_state) = app.model.ui.file_info_popup
-                && popup_state.file_path == file_path
+                && popup_state.image_key() == image_key
             {
-                log_debug(&format!("Updating image state for {}", file_path));
+                log_debug(&format!("Updating image state for {}", image_key));
 
                 // Update file_content based on image state
-                if let Some(img_state) = app.image_state_map.get(&file_path) {
+                if let Some(img_state) = app.image_state_map.get(&image_key) {
                     match img_state {
                         ImagePreviewState::Ready { .. } => {
                             popup_state.file_content =
@@ -1159,6 +1159,7 @@ where
 
         app.refresh_folder_config().await;
         app.poll_system_log();
+        app.poll_folder_versions(std::time::Instant::now());
 
         // Refresh device/system status periodically (less frequently than folder stats)
         // System status every 30 seconds, connection stats every 2-3 seconds

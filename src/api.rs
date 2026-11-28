@@ -3,7 +3,7 @@ use crate::utils;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn log_debug(msg: &str) {
     use std::io::Write;
@@ -91,6 +91,23 @@ pub struct BrowseItem {
     pub mod_time: String,
     #[serde(default)]
     pub size: u64,
+}
+
+/// One saved version of a file, from `/rest/folder/versions`. Times are RFC 3339 strings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct FileVersion {
+    #[serde(rename = "versionTime")]
+    pub version_time: String,
+    #[serde(rename = "modTime")]
+    pub mod_time: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VersionsError {
+    NoVersioner,
+    Paused,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +370,7 @@ fn is_real_last_file(at: std::time::SystemTime, filename: &str) -> bool {
     !filename.is_empty() && at > std::time::UNIX_EPOCH
 }
 
+const FOLDER_VERSIONS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const FOLDER_CONFIG_PATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -411,6 +429,41 @@ impl SyncthingClient {
             .find(|device| device.id == my_id)
             .map(|device| device.name.clone())
             .ok_or_else(|| anyhow::anyhow!("Local device ID not found in config"))
+    }
+
+    /// Saved versions per file path. Syncthing answers 500 with a plain-text reason when the
+    /// folder has no versioner or is paused.
+    pub async fn get_folder_versions(
+        &self,
+        folder_id: &str,
+    ) -> Result<HashMap<String, Vec<FileVersion>>, VersionsError> {
+        let url = format!(
+            "{}/rest/folder/versions?folder={}",
+            self.base_url,
+            urlencoding::encode(folder_id)
+        );
+        let response = self
+            .client
+            .get(&url)
+            .header("X-API-Key", &self.api_key)
+            .timeout(FOLDER_VERSIONS_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| VersionsError::Failed(format!("{e:#}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(match text.trim() {
+                "folder has no versioner" => VersionsError::NoVersioner,
+                "folder is paused" => VersionsError::Paused,
+                other => VersionsError::Failed(format!("{} - {}", status, other)),
+            });
+        }
+        let versions = response
+            .json::<Option<HashMap<String, Vec<FileVersion>>>>()
+            .await
+            .map_err(|e| VersionsError::Failed(format!("{e:#}")))?;
+        Ok(versions.unwrap_or_default())
     }
 
     pub async fn browse_folder(
@@ -1700,5 +1753,78 @@ mod tests {
             .to_string();
         assert!(err.contains("500"), "{}", err);
         assert!(err.contains("requested versioning type"), "{}", err);
+    }
+
+    // ========================================
+    // FOLDER VERSIONS
+    // ========================================
+
+    async fn folder_versions(
+        status: &'static str,
+        body: &'static str,
+    ) -> (
+        Result<std::collections::HashMap<String, Vec<FileVersion>>, VersionsError>,
+        String,
+    ) {
+        let (url, mut requests) = crate::test_http::spawn_stub(status, body).await;
+        let client = SyncthingClient::new(url, "key".to_string());
+        let versions = client.get_folder_versions("my notes").await;
+        (versions, requests.recv().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_get_folder_versions_parses_reply() {
+        let body = r#"{"docs/a.md":[{"versionTime":"2026-11-27T14:30:05+01:00","modTime":"2026-11-27T13:00:00+01:00","size":12}]}"#;
+        let (map, request) = folder_versions("200 OK", body).await;
+        assert_eq!(
+            request,
+            "GET /rest/folder/versions?folder=my%20notes HTTP/1.1"
+        );
+        let map = map.unwrap();
+        assert_eq!(map["docs/a.md"][0].size, 12);
+        assert_eq!(
+            map["docs/a.md"][0].version_time,
+            "2026-11-27T14:30:05+01:00"
+        );
+        assert_eq!(map["docs/a.md"][0].mod_time, "2026-11-27T13:00:00+01:00");
+    }
+
+    #[tokio::test]
+    async fn test_get_folder_versions_empty_and_null_are_empty() {
+        for body in ["{}", "null"] {
+            let (map, _) = folder_versions("200 OK", body).await;
+            assert!(map.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_folder_versions_no_versioner() {
+        let (map, _) =
+            folder_versions("500 Internal Server Error", "folder has no versioner\n").await;
+        assert_eq!(map, Err(VersionsError::NoVersioner));
+    }
+
+    #[tokio::test]
+    async fn test_get_folder_versions_paused() {
+        let (map, _) = folder_versions("500 Internal Server Error", "folder is paused\n").await;
+        assert_eq!(map, Err(VersionsError::Paused));
+    }
+
+    #[tokio::test]
+    async fn test_get_folder_versions_other_failure() {
+        let (map, _) = folder_versions("500 Internal Server Error", "no such folder\n").await;
+        match map {
+            Err(VersionsError::Failed(s)) => {
+                assert!(s.contains("500"), "{s}");
+                assert!(s.contains("no such folder"), "{s}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_folder_versions_bad_json() {
+        let (map, _) = folder_versions("200 OK", "[1,2]").await;
+        assert!(matches!(map, Err(VersionsError::Failed(_))));
     }
 }

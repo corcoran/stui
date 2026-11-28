@@ -1036,6 +1036,16 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
 
     // Handle file info popup
     if app.model.ui.file_info_popup.is_some() && key.code == KeyCode::Char('o') {
+        if let Some(warning) = app
+            .model
+            .ui
+            .file_info_popup
+            .as_ref()
+            .and_then(version_open_warning)
+        {
+            app.model.ui.show_warning(warning);
+            return Ok(());
+        }
         let outcome = app.open_previewed_file();
         toast_open_outcome(app, outcome, |path| format!("Opened: {}", path));
         return Ok(());
@@ -1129,6 +1139,18 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 // Go to bottom (set to a very large number, will be clamped by rendering)
                 popup_state.scroll_offset = u16::MAX;
                 app.model.ui.vim_command_state = model::VimCommandState::None;
+                return Ok(());
+            }
+            KeyCode::Char('[') | KeyCode::Char(']') => {
+                let was_image = popup_state.is_image;
+                app.model.ui.vim_command_state = model::VimCommandState::None;
+                if app
+                    .step_preview_version(key.code == KeyCode::Char(']'))
+                    .await
+                    && was_image
+                {
+                    app.model.ui.sixel_cleanup_frames = 1;
+                }
                 return Ok(());
             }
             _ => {
@@ -1253,6 +1275,9 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
             if app.model.navigation.focus_level > 0
                 && !key.modifiers.contains(KeyModifiers::CONTROL) =>
         {
+            if warn_on_deleted_row(app) {
+                return Ok(());
+            }
             let selection = app.model.current_level().and_then(|level| {
                 level.selected_item().map(|item| {
                     (
@@ -1344,6 +1369,9 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
             app.page_up(40).await;
         }
         KeyCode::Char('d') => {
+            if warn_on_deleted_row(app) {
+                return Ok(());
+            }
             // Flush pending writes before destructive operation
             app.flush_pending_db_writes();
             // Delete file from disk (with confirmation)
@@ -1351,6 +1379,9 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
         }
         KeyCode::Char('i') => {
             // Toggle ignore state (add or remove from .stignore)
+            if warn_on_deleted_row(app) {
+                return Ok(());
+            }
             match app.toggle_ignore().await {
                 Ok(crate::app::ignore::IgnoreToggle::Unignored(item_name)) => {
                     app.model.ui.show_success(unignore_toast(&item_name));
@@ -1362,6 +1393,9 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
             }
         }
         KeyCode::Char('I') => {
+            if warn_on_deleted_row(app) {
+                return Ok(());
+            }
             // Flush pending writes before destructive operation
             app.flush_pending_db_writes();
             // Ignore file AND delete from disk
@@ -1385,6 +1419,9 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
             }
         }
         KeyCode::Char('o') if app.model.navigation.focus_level > 0 => {
+            if warn_on_deleted_row(app) {
+                return Ok(());
+            }
             let outcome = app.open_selected_item();
             toast_open_outcome(app, outcome, |path| format!("Opened: {}", path));
         }
@@ -1444,12 +1481,50 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
             }
         }
         KeyCode::Char('c') if app.model.navigation.focus_level > 0 => {
+            if app.selected_deleted_row().is_some() && app.deleted_row_host_path().is_none() {
+                app.model
+                    .ui
+                    .show_warning(crate::logic::versions::versions_unmapped_message());
+                return Ok(());
+            }
             let outcome = app.copy_to_clipboard();
             toast_copy_outcome(app, outcome);
         }
         KeyCode::Char('f') if app.model.navigation.focus_level > 0 => {
             // Toggle out-of-sync filter (only in breadcrumb view)
             app.activate_out_of_sync_filter();
+        }
+        KeyCode::Char('v') if app.model.navigation.focus_level > 0 => {
+            use crate::app::versions::VersionsToggle;
+            use crate::logic::versions;
+            let label = app
+                .model
+                .navigation
+                .breadcrumb_trail
+                .first()
+                .map(|level| versions::folder_label(&app.model.syncthing.folders, &level.folder_id))
+                .unwrap_or_default();
+            match app.toggle_versions_filter() {
+                VersionsToggle::VersioningOff => app
+                    .model
+                    .ui
+                    .show_warning(versions::versioning_off_message(&label)),
+                VersionsToggle::External => app
+                    .model
+                    .ui
+                    .show_warning(versions::external_message(&label)),
+                VersionsToggle::Paused => {
+                    app.model.ui.show_warning(versions::paused_message(&label))
+                }
+                VersionsToggle::NoVersions => app
+                    .model
+                    .ui
+                    .show_info(versions::no_versions_message(&label)),
+                VersionsToggle::On
+                | VersionsToggle::Off
+                | VersionsToggle::Loading
+                | VersionsToggle::Cancelled => {}
+            }
         }
         KeyCode::Char('u') if app.model.navigation.focus_level == 0 => {
             // Open folder update history modal (folder view only)
@@ -1516,6 +1591,10 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                     app.model.ui.sixel_cleanup_frames = 1;
                 }
                 app.model.ui.file_info_popup = None;
+            } else if let Some((name, true)) = app.selected_deleted_row() {
+                app.model
+                    .ui
+                    .show_warning(crate::logic::versions::deleted_message(&name));
             } else {
                 // Open popup for selected item
                 if let Some(level) = app
@@ -1691,6 +1770,33 @@ fn toast_copy_outcome(app: &mut App, outcome: crate::app::file_ops::CopyOutcome)
             .show_success(format!("Sent to the terminal clipboard: {}", text)),
         CopyOutcome::NothingToCopy => {}
     }
+}
+
+/// Warns that the selected row exists only as saved versions; true when it did
+fn warn_on_deleted_row(app: &mut App) -> bool {
+    let Some((name, is_dir)) = app.selected_deleted_row() else {
+        return false;
+    };
+    let message = if is_dir {
+        crate::logic::versions::deleted_message(&name)
+    } else {
+        crate::logic::versions::deleted_file_message(&name)
+    };
+    app.model.ui.show_warning(message);
+    true
+}
+
+/// Why `o` in the preview opens nothing: a saved version is shown, or the file exists only
+/// as saved versions
+fn version_open_warning(popup: &model::FileInfoPopupState) -> Option<String> {
+    let versions = popup.versions.as_ref()?;
+    if !versions.has_current {
+        let name = popup.file_path.rsplit('/').next().unwrap_or_default();
+        return Some(crate::logic::versions::deleted_message(name));
+    }
+    versions
+        .selected
+        .map(|_| crate::logic::versions::open_version_message().to_string())
 }
 
 /// Toast for the result of `o`; `opened` words the success message
