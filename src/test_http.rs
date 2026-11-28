@@ -14,8 +14,12 @@ pub(crate) struct RecordedRequest {
     pub body: String,
 }
 
+/// Status for `spawn_recording_stub` that closes the connection without answering
+pub(crate) const DROP_CONNECTION: &str = "DROP_CONNECTION";
+
 /// Local HTTP server answering the n-th request (counted across connections) with
-/// `responses[min(n, len - 1)]`. The receiver yields each request with its body.
+/// `responses[min(n, len - 1)]`, or closing the connection for `DROP_CONNECTION`. The receiver
+/// yields each request with its body.
 pub(crate) async fn spawn_recording_stub(
     responses: Vec<(&'static str, &'static str)>,
 ) -> (
@@ -66,6 +70,9 @@ pub(crate) async fn spawn_recording_stub(
                 let n = counter.fetch_add(1, Ordering::SeqCst);
                 let (status, reply) = responses[n.min(responses.len() - 1)];
                 let _ = tx.send(RecordedRequest { line, body });
+                if status == DROP_CONNECTION {
+                    return;
+                }
                 let response = format!(
                     "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     status,

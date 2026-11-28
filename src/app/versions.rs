@@ -1,19 +1,24 @@
 //! Saved versions: fetching and holding a folder's `/rest/folder/versions`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::App;
 use crate::api::{FileVersion, Folder, VersionsError};
 use crate::logic::display::level_sort_states;
 use crate::logic::need_paging::out_of_sync_dir_prefixes;
+use crate::logic::pending::Observation;
+use crate::logic::sync_states::breadcrumb_item_path;
 use crate::logic::versioning::versions_location;
 use crate::logic::versions::{
-    FilteredLevel, filter_level, listable, newest_first, sort_rows, version_paths,
+    FilteredLevel, UndeleteOutcome, filter_level, list_time, listable, newest_first, newest_time,
+    paths_below, sort_rows, version_paths,
 };
+use crate::model::pending::{PATH_DEADLINE, PendingKind};
 use crate::model::syncthing::ConnectionState;
 use crate::model::types::{
-    ConfirmAction, PreviewDetailsRefetch, PreviewVersions, RestoreInFlight, VersionsFilterState,
+    ConfirmAction, PreviewDetailsRefetch, PreviewVersions, RestoreInFlight, UndeleteTarget,
+    VersionsFilterState,
 };
 use crate::services::api::{ApiRequest, RestoreOutcome};
 
@@ -492,6 +497,121 @@ impl App {
             .find(|rel| std::path::Path::new(&format!("{root}/{rel}")).exists())
             .or_else(|| candidates.first())?;
         Some(format!("{root}/{found}"))
+    }
+
+    /// The selected deleted row of the focused level as an undelete target; `None` for any
+    /// other row or while the folder's versions aren't held
+    pub fn undelete_target(&self) -> Option<UndeleteTarget> {
+        let (name, is_dir) = self.selected_deleted_row()?;
+        let nav = &self.model.navigation;
+        let level = nav.breadcrumb_trail.get(nav.focus_level.checked_sub(1)?)?;
+        let map = self
+            .model
+            .syncthing
+            .versions
+            .get(&level.folder_id)?
+            .by_path
+            .as_ref()?;
+        let path = breadcrumb_item_path(level.prefix.as_deref(), &name);
+        let (label, paths, saved) = if is_dir {
+            (format!("{name}/"), paths_below(map, &path), None)
+        } else {
+            let saved = newest_time(map, &path).map(|time| list_time(time, chrono::Local::now()));
+            (name, vec![path.clone()], saved)
+        };
+        Some(UndeleteTarget {
+            folder_id: level.folder_id.clone(),
+            path,
+            label,
+            is_dir,
+            paths,
+            saved,
+        })
+    }
+
+    /// Whether an undelete or the preview's restore is running for `path` or a path below it
+    pub fn restore_running_at_or_below(&self, folder_id: &str, path: &str) -> bool {
+        let below = format!("{path}/");
+        self.model.pending.undeleting_at_or_below(folder_id, path)
+            || self.model.ui.restore_in_flight.as_ref().is_some_and(|f| {
+                f.folder_id == folder_id && (f.path == path || f.path.starts_with(&below))
+            })
+    }
+
+    /// Mark the row and each of the target's paths as undeleting and send the request
+    pub fn start_undelete(&mut self, target: &UndeleteTarget) {
+        let row = std::iter::once(&target.path).filter(|p| !target.paths.contains(p));
+        for path in row.chain(&target.paths) {
+            self.record_pending(&target.folder_id, path, PendingKind::Undeleting);
+        }
+        let receive_only = self
+            .model
+            .syncthing
+            .get_folder(&target.folder_id)
+            .is_some_and(|f| f.folder_type == "receiveonly");
+        let _ = self.api_tx.send(ApiRequest::UndeleteFromVersions {
+            folder_id: target.folder_id.clone(),
+            path: target.path.clone(),
+            is_dir: target.is_dir,
+            receive_only,
+        });
+    }
+
+    /// Apply an undelete's reply to the `Undeleting` changes at or below `path`: present paths
+    /// are confirmed, other restored paths (every path when Syncthing didn't answer) get
+    /// `PATH_DEADLINE` from now, and the rest (skipped, failed, never posted, or all of them
+    /// when the request failed) are dropped. When anything may have been restored, the row's
+    /// own change gets `PATH_DEADLINE` even when it is present and its level is listed again,
+    /// so the row stays 🔄 until a listing shows it. Always refetches the folder's versions and
+    /// status.
+    pub fn finish_undelete(&mut self, folder_id: &str, path: &str, outcome: &UndeleteOutcome) {
+        let now = Instant::now();
+        let below = format!("{path}/");
+        let undeleting: Vec<String> = self
+            .model
+            .pending
+            .in_folder(folder_id)
+            .filter(|(p, change)| {
+                change.kind == PendingKind::Undeleting && (*p == path || p.starts_with(&below))
+            })
+            .map(|(p, _)| p.to_string())
+            .collect();
+        let (restored, present): (HashSet<&str>, HashSet<&str>) = match outcome {
+            UndeleteOutcome::Done(result) => (
+                result.restored.iter().map(String::as_str).collect(),
+                result.present.iter().map(String::as_str).collect(),
+            ),
+            UndeleteOutcome::Failed(_) | UndeleteOutcome::NoAnswer(_) => Default::default(),
+        };
+        let no_answer = matches!(outcome, UndeleteOutcome::NoAnswer(_));
+        let restored_any = no_answer || !restored.is_empty();
+        for p in &undeleting {
+            if restored_any && p == path {
+                self.model
+                    .pending
+                    .set_deadline(folder_id, p, now + PATH_DEADLINE);
+            } else if present.contains(p.as_str()) {
+                let listed = Observation::Listed {
+                    present: true,
+                    requested_at: now,
+                };
+                self.observe_path(folder_id, p, listed);
+            } else if no_answer || restored.contains(p.as_str()) {
+                self.model
+                    .pending
+                    .set_deadline(folder_id, p, now + PATH_DEADLINE);
+            } else {
+                self.observe_path(folder_id, p, Observation::ActionFailed);
+            }
+        }
+        if restored_any {
+            self.relist_level_of(folder_id, path);
+        }
+        self.request_folder_versions(folder_id);
+        let _ = self.api_tx.send(ApiRequest::GetFolderStatus {
+            folder_id: folder_id.to_string(),
+            requested_at: now,
+        });
     }
 
     /// Send the restore a confirmation asked for. Does nothing while another restore runs.
@@ -2396,7 +2516,7 @@ mod tests {
     async fn test_blocked_keys_warn_on_deleted_file() {
         let (mut app, mut rx, dir) = with_deleted_rows("blockfile");
         select_row(&mut app, "gone.md");
-        for key in ['d', 'i', 'I', 'o', 'u'] {
+        for key in ['d', 'i', 'I', 'o'] {
             app.model.ui.toast = None;
             press(&mut app, KeyCode::Char(key)).await;
             assert_eq!(
@@ -2419,7 +2539,7 @@ mod tests {
     async fn test_blocked_keys_warn_on_deleted_dir() {
         let (mut app, mut rx, dir) = with_deleted_rows("blockdir");
         select_row(&mut app, "old");
-        for key in ['d', 'i', 'I', 'o', 'u'] {
+        for key in ['d', 'i', 'I', 'o'] {
             app.model.ui.toast = None;
             press(&mut app, KeyCode::Char(key)).await;
             assert_eq!(
@@ -2749,11 +2869,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_r_on_version_asks_to_confirm() {
+    async fn test_u_on_version_asks_to_confirm() {
         let (mut app, _rx, dir) = versioned_folder("rask", &[(NEWER_FILE, b"newest\n")]);
         preview(&mut app, "notes.md").await;
         press(&mut app, KeyCode::Char(']')).await;
-        press(&mut app, KeyCode::Char('R')).await;
+        press(&mut app, KeyCode::Char('u')).await;
         assert_eq!(
             app.model.ui.confirm_action,
             Some(ConfirmAction::RestoreVersion {
@@ -2771,10 +2891,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_r_on_current_warns() {
+    async fn test_capital_r_on_version_does_nothing() {
+        let (mut app, _rx, dir) = versioned_folder("rcap", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        press(&mut app, KeyCode::Char('R')).await;
+        assert!(app.model.ui.confirm_action.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_ctrl_u_still_scrolls_up() {
+        let (mut app, _rx, dir) = versioned_folder("ctrlu", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        app.model.ui.file_info_popup.as_mut().unwrap().scroll_offset = 20;
+        press_with(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        assert!(app.model.ui.confirm_action.is_none());
+        assert_eq!(popup(&app).scroll_offset, 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_u_on_current_warns() {
         let (mut app, _rx, dir) = versioned_folder("rcur", &[]);
         preview(&mut app, "notes.md").await;
-        press(&mut app, KeyCode::Char('R')).await;
+        press(&mut app, KeyCode::Char('u')).await;
         assert!(app.model.ui.confirm_action.is_none());
         assert_eq!(
             toast(&app),
@@ -2787,14 +2929,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_r_while_restore_runs_toasts() {
+    async fn test_u_while_restore_runs_toasts() {
         let (mut app, mut rx, dir) = versioned_folder("rrun", &[(NEWER_FILE, b"newest\n")]);
         preview(&mut app, "notes.md").await;
         press(&mut app, KeyCode::Char(']')).await;
-        press(&mut app, KeyCode::Char('R')).await;
+        press(&mut app, KeyCode::Char('u')).await;
         press(&mut app, KeyCode::Char('y')).await;
         assert!(app.model.ui.restore_in_flight.is_some());
-        press(&mut app, KeyCode::Char('R')).await;
+        press(&mut app, KeyCode::Char('u')).await;
         assert!(app.model.ui.confirm_action.is_none());
         assert_eq!(
             toast(&app),
@@ -2805,11 +2947,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_u_while_the_file_undeletes_toasts() {
+        let (mut app, mut rx, dir) = versioned_folder("uundel", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        app.record_pending("docs", "notes.md", PendingKind::Undeleting);
+        press(&mut app, KeyCode::Char('u')).await;
+        assert!(app.model.ui.confirm_action.is_none());
+        assert_eq!(
+            toast(&app),
+            Some(("A restore is already running".to_string(), ToastKind::Info))
+        );
+        assert!(restore_requests(&mut rx).is_empty());
+
+        app.model.pending.remove("docs", "notes.md");
+        app.record_pending("docs", "other.md", PendingKind::Undeleting);
+        press(&mut app, KeyCode::Char('u')).await;
+        assert!(matches!(
+            app.model.ui.confirm_action,
+            Some(ConfirmAction::RestoreVersion { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn test_y_sends_one_restore() {
         let (mut app, mut rx, dir) = versioned_folder("ry", &[(NEWER_FILE, b"newest\n")]);
         preview(&mut app, "notes.md").await;
         press(&mut app, KeyCode::Char(']')).await;
-        press(&mut app, KeyCode::Char('R')).await;
+        press(&mut app, KeyCode::Char('u')).await;
         press(&mut app, KeyCode::Char('y')).await;
         assert!(app.model.ui.confirm_action.is_none());
         let flight = app.model.ui.restore_in_flight.clone().expect("in flight");
@@ -2846,7 +3012,7 @@ mod tests {
         preview(&mut app, "notes.md").await;
         press(&mut app, KeyCode::Char(']')).await;
         for key in [KeyCode::Char('n'), KeyCode::Char('N'), KeyCode::Esc] {
-            press(&mut app, KeyCode::Char('R')).await;
+            press(&mut app, KeyCode::Char('u')).await;
             assert!(app.model.ui.confirm_action.is_some());
             press(&mut app, key).await;
             assert!(app.model.ui.confirm_action.is_none());
@@ -2874,7 +3040,7 @@ mod tests {
         preview(&mut app, "gone.md").await;
         let versions = popup(&app).versions.as_ref().expect("versions");
         assert!(!versions.has_current);
-        press(&mut app, KeyCode::Char('R')).await;
+        press(&mut app, KeyCode::Char('u')).await;
         match &app.model.ui.confirm_action {
             Some(ConfirmAction::RestoreVersion {
                 deleted,
@@ -2910,7 +3076,7 @@ mod tests {
             versions.trash_can = true;
             versions.has_current = current;
             versions.selected = Some(0);
-            press(&mut app, KeyCode::Char('R')).await;
+            press(&mut app, KeyCode::Char('u')).await;
             match &app.model.ui.confirm_action {
                 Some(ConfirmAction::RestoreVersion {
                     trash_can_nested, ..
@@ -2926,7 +3092,7 @@ mod tests {
         let (mut app, _rx, dir) = versioned_folder("rdraw", &[(NEWER_FILE, b"newest\n")]);
         preview(&mut app, "notes.md").await;
         press(&mut app, KeyCode::Char(']')).await;
-        press(&mut app, KeyCode::Char('R')).await;
+        press(&mut app, KeyCode::Char('u')).await;
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
@@ -2956,7 +3122,7 @@ mod tests {
         if entry(app).is_none() {
             press(app, KeyCode::Char(']')).await;
         }
-        press(app, KeyCode::Char('R')).await;
+        press(app, KeyCode::Char('u')).await;
         press(app, KeyCode::Char('y')).await;
         assert!(app.model.ui.restore_in_flight.is_some());
         while rx.try_recv().is_ok() {}
@@ -3076,7 +3242,7 @@ mod tests {
         assert_eq!(content(&app), Ok("restored\n"));
 
         press(&mut app, KeyCode::Char(']')).await;
-        press(&mut app, KeyCode::Char('R')).await;
+        press(&mut app, KeyCode::Char('u')).await;
         assert!(matches!(
             app.model.ui.confirm_action,
             Some(ConfirmAction::RestoreVersion { deleted: false, .. })
@@ -3372,5 +3538,712 @@ mod tests {
         app.load_pending_preview_details().await;
         assert!(app.model.ui.preview_details_refetch.is_none());
         assert!(popup(&app).file_details.is_none());
+    }
+
+    // ========================================
+    // UNDELETE
+    // ========================================
+
+    use crate::api::SyncState;
+    use crate::logic::display::{ItemDisplay, level_item_display};
+    use crate::logic::versions::{UndeleteOutcome, UndeleteResult};
+    use crate::model::UndeleteTarget;
+    use crate::model::pending::{PATH_DEADLINE, PendingKind};
+
+    const GONE_TIME: &str = "2026-11-26T09:12:00Z";
+
+    /// Notes at its root under the versions filter: `a.txt` exists, `gone.md` is a deleted
+    /// file, `old` a deleted directory holding `old/a.md` and `old/sub/b.md`, and
+    /// `docs/gone2.md` is deleted inside the existing `docs`. No request is in flight.
+    fn undeleting() -> (App, UnboundedReceiver<ApiRequest>) {
+        let versions = HashMap::from([
+            ("a.txt".to_string(), vec![version("2026-01-01T10:00:00Z")]),
+            (
+                "gone.md".to_string(),
+                vec![version("2026-11-20T08:00:00Z"), version(GONE_TIME)],
+            ),
+            ("old/a.md".to_string(), vec![version(GONE_TIME)]),
+            ("old/sub/b.md".to_string(), vec![version(GONE_TIME)]),
+            ("docs/gone2.md".to_string(), vec![version(GONE_TIME)]),
+        ]);
+        let (mut app, mut rx) = browsing_holding(versions.clone());
+        assert!(matches!(app.toggle_versions_filter(), VersionsToggle::On));
+        let (_, generation) = sent_versions(&mut rx).expect("refetch");
+        app.apply_folder_versions("f1", generation, Ok(versions));
+        assert!(rx.try_recv().is_err());
+        (app, rx)
+    }
+
+    fn pending_kind(app: &App, path: &str) -> Option<PendingKind> {
+        app.model.pending.get("f1", path).map(|c| c.kind.clone())
+    }
+
+    /// Versions fetches, status requests and root listings of `f1` sent since the last call
+    fn undelete_follow_ups(rx: &mut UnboundedReceiver<ApiRequest>) -> (usize, usize, usize) {
+        let (mut fetches, mut statuses, mut listings) = (0, 0, 0);
+        while let Ok(req) = rx.try_recv() {
+            match req {
+                ApiRequest::GetFolderVersions { folder_id, .. } if folder_id == "f1" => {
+                    fetches += 1
+                }
+                ApiRequest::GetFolderStatus { folder_id, .. } if folder_id == "f1" => statuses += 1,
+                ApiRequest::BrowseFolder {
+                    folder_id, prefix, ..
+                } if folder_id == "f1" && prefix.is_none() => listings += 1,
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+        (fetches, statuses, listings)
+    }
+
+    fn row_display(app: &App, name: &str) -> Option<ItemDisplay> {
+        let level = &app.model.navigation.breadcrumb_trail[0];
+        let item = level.display_items().iter().find(|i| i.name == name)?;
+        level_item_display(&app.model.syncthing, level, item, &app.model.pending)
+    }
+
+    /// Start the undelete of the root row `name` and drop the requests it sent
+    fn start_row(app: &mut App, rx: &mut UnboundedReceiver<ApiRequest>, name: &str) {
+        select_row(app, name);
+        let target = app.undelete_target().expect("deleted row");
+        app.start_undelete(&target);
+        while rx.try_recv().is_ok() {}
+    }
+
+    /// Failed paths fail with `denied`
+    fn undelete_done(
+        restored: &[&str],
+        present: &[&str],
+        skipped: &[&str],
+        failed: &[&str],
+    ) -> UndeleteOutcome {
+        let owned = |paths: &[&str]| paths.iter().map(|p| p.to_string()).collect();
+        UndeleteOutcome::Done(UndeleteResult {
+            restored: owned(restored),
+            skipped: owned(skipped),
+            failed: failed
+                .iter()
+                .map(|p| (p.to_string(), "denied".to_string()))
+                .collect(),
+            present: owned(present),
+        })
+    }
+
+    fn undeleted(app: &mut App, path: &str, is_dir: bool, outcome: UndeleteOutcome) {
+        handle_api_response(
+            app,
+            ApiResponse::Undeleted {
+                folder_id: "f1".to_string(),
+                path: path.to_string(),
+                is_dir,
+                outcome,
+            },
+        );
+    }
+
+    #[test]
+    fn test_undelete_target_for_deleted_folder_row() {
+        let (mut app, _rx) = undeleting();
+        select_row(&mut app, "old");
+        assert_eq!(
+            app.undelete_target(),
+            Some(UndeleteTarget {
+                folder_id: "f1".to_string(),
+                path: "old".to_string(),
+                label: "old/".to_string(),
+                is_dir: true,
+                paths: vec!["old/a.md".to_string(), "old/sub/b.md".to_string()],
+                saved: None,
+            })
+        );
+        select_row(&mut app, "gone.md");
+        assert_eq!(
+            app.undelete_target(),
+            Some(UndeleteTarget {
+                folder_id: "f1".to_string(),
+                path: "gone.md".to_string(),
+                label: "gone.md".to_string(),
+                is_dir: false,
+                paths: vec!["gone.md".to_string()],
+                saved: Some(saved(GONE_TIME)),
+            })
+        );
+        for name in ["a.txt", "docs"] {
+            select_row(&mut app, name);
+            assert_eq!(app.undelete_target(), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_undelete_target_in_a_subfolder() {
+        let (mut app, _rx) = undeleting();
+        push_level(&mut app, "docs/", vec![file_item("c.txt")]);
+        app.apply_versions_filter();
+        let level = &mut app.model.navigation.breadcrumb_trail[1];
+        level.selected_index = level
+            .display_items()
+            .iter()
+            .position(|i| i.name == "gone2.md");
+        let target = app.undelete_target().expect("deleted row");
+        assert_eq!(target.path, "docs/gone2.md");
+        assert_eq!(target.label, "gone2.md");
+        assert_eq!(target.paths, vec!["docs/gone2.md".to_string()]);
+    }
+
+    #[test]
+    fn test_start_undelete_records_and_sends() {
+        let (mut app, mut rx) = undeleting();
+        for (name, is_dir, paths) in [
+            ("old", true, vec!["old", "old/a.md", "old/sub/b.md"]),
+            ("gone.md", false, vec!["gone.md"]),
+        ] {
+            select_row(&mut app, name);
+            let target = app.undelete_target().expect("deleted row");
+            app.start_undelete(&target);
+            for path in paths {
+                assert_eq!(
+                    pending_kind(&app, path),
+                    Some(PendingKind::Undeleting),
+                    "{path}"
+                );
+            }
+            let sent: Vec<ApiRequest> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(
+                matches!(
+                    &sent[0],
+                    ApiRequest::UndeleteFromVersions {
+                        folder_id,
+                        path,
+                        is_dir: dir,
+                        receive_only: false,
+                    } if folder_id == "f1" && path == name && *dir == is_dir
+                ),
+                "{sent:?}"
+            );
+        }
+    }
+
+    /// `undeleting` in a Receive Only folder
+    fn undeleting_receive_only() -> (App, UnboundedReceiver<ApiRequest>) {
+        let (mut app, rx) = undeleting();
+        let mut folder = notes("simple", false);
+        folder.folder_type = "receiveonly".to_string();
+        app.model.set_folders(vec![folder]);
+        (app, rx)
+    }
+
+    #[test]
+    fn test_start_undelete_names_a_receive_only_folder() {
+        let (mut app, mut rx) = undeleting_receive_only();
+        select_row(&mut app, "old");
+        let target = app.undelete_target().expect("deleted row");
+        app.start_undelete(&target);
+        let sent: Vec<ApiRequest> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ApiRequest::UndeleteFromVersions {
+                    receive_only: true,
+                    ..
+                }]
+            ),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn test_finish_undelete_resolves_paths() {
+        let (mut app, mut rx) = undeleting();
+        for path in ["old/a", "old/b", "old/c", "old/d", "old2/x", "other.md"] {
+            app.record_pending("f1", path, PendingKind::Undeleting);
+        }
+        let before = Instant::now();
+        app.finish_undelete(
+            "f1",
+            "old",
+            &undelete_done(&["old/a", "old/b"], &["old/a"], &["old/c"], &["old/d"]),
+        );
+        let after = Instant::now();
+        for path in ["old/a", "old/c", "old/d"] {
+            assert_eq!(pending_kind(&app, path), None, "{path}");
+        }
+        let b = app.model.pending.get("f1", "old/b").expect("old/b pending");
+        assert_eq!(b.kind, PendingKind::Undeleting);
+        let deadline = b.deadline.expect("deadline");
+        assert!(deadline >= before + PATH_DEADLINE && deadline <= after + PATH_DEADLINE);
+        for path in ["old2/x", "other.md"] {
+            let change = app.model.pending.get("f1", path).expect(path);
+            assert!(change.deadline.is_none(), "{path}");
+        }
+        assert_eq!(undelete_follow_ups(&mut rx), (1, 1, 1));
+    }
+
+    #[test]
+    fn test_finish_undelete_drops_paths_it_did_not_post() {
+        let (mut app, _rx) = undeleting();
+        app.record_pending("f1", "old/pruned", PendingKind::Undeleting);
+        app.record_pending("f1", "old/c", PendingKind::Unignored);
+        app.finish_undelete("f1", "old", &undelete_done(&[], &[], &["old/c"], &[]));
+        assert_eq!(pending_kind(&app, "old/pruned"), None);
+        assert_eq!(pending_kind(&app, "old/c"), Some(PendingKind::Unignored));
+    }
+
+    #[test]
+    fn test_finish_undelete_failed_clears_all() {
+        let (mut app, mut rx) = undeleting();
+        for path in ["old/a.md", "old/sub/b.md", "old2/c.md"] {
+            app.record_pending("f1", path, PendingKind::Undeleting);
+        }
+        app.finish_undelete(
+            "f1",
+            "old",
+            &UndeleteOutcome::Failed("folder is paused".to_string()),
+        );
+        assert!(!app.model.pending.undeleting_at_or_below("f1", "old"));
+        assert_eq!(
+            pending_kind(&app, "old2/c.md"),
+            Some(PendingKind::Undeleting)
+        );
+        assert_eq!(undelete_follow_ups(&mut rx), (1, 1, 0));
+    }
+
+    #[test]
+    fn test_finish_undelete_no_answer_keeps_paths_with_deadline() {
+        let (mut app, mut rx) = undeleting();
+        for path in ["old", "old/a.md", "old/sub/b.md", "old2/c.md"] {
+            app.record_pending("f1", path, PendingKind::Undeleting);
+        }
+        let before = Instant::now();
+        app.finish_undelete(
+            "f1",
+            "old",
+            &UndeleteOutcome::NoAnswer("operation timed out".to_string()),
+        );
+        let after = Instant::now();
+        for path in ["old", "old/a.md", "old/sub/b.md"] {
+            let change = app.model.pending.get("f1", path).expect(path);
+            assert_eq!(change.kind, PendingKind::Undeleting, "{path}");
+            let deadline = change.deadline.expect("deadline");
+            assert!(
+                deadline >= before + PATH_DEADLINE && deadline <= after + PATH_DEADLINE,
+                "{path}"
+            );
+        }
+        let other = app.model.pending.get("f1", "old2/c.md").expect("old2/c.md");
+        assert!(other.deadline.is_none());
+        assert_eq!(undelete_follow_ups(&mut rx), (1, 1, 1));
+    }
+
+    #[test]
+    fn test_restored_row_stays_syncing_until_listed() {
+        for (name, is_dir, files) in [
+            ("old", true, vec!["old/a.md", "old/sub/b.md"]),
+            ("gone.md", false, vec!["gone.md"]),
+        ] {
+            let (mut app, mut rx) = undeleting();
+            start_row(&mut app, &mut rx, name);
+            undeleted(
+                &mut app,
+                name,
+                is_dir,
+                undelete_done(&files, &files, &[], &[]),
+            );
+            let row = app.model.pending.get("f1", name).expect(name);
+            assert!(row.deadline.is_some(), "{name}");
+            assert_eq!(
+                row_display(&app, name),
+                Some(ItemDisplay::State(SyncState::Syncing)),
+                "{name}"
+            );
+            assert_eq!(undelete_follow_ups(&mut rx), (1, 1, 1), "{name}");
+
+            let mut items = vec![
+                file_item("a.txt"),
+                file_item("b.txt"),
+                dir_item("docs"),
+                dir_item("empty"),
+            ];
+            items.push(if is_dir {
+                dir_item(name)
+            } else {
+                file_item(name)
+            });
+            handle_api_response(
+                &mut app,
+                ApiResponse::BrowseResult {
+                    folder_id: "f1".to_string(),
+                    prefix: None,
+                    items: Ok(items),
+                    requested_at: Instant::now(),
+                },
+            );
+            assert_eq!(pending_kind(&app, name), None, "{name}");
+            assert!(
+                !app.model.navigation.breadcrumb_trail[0]
+                    .deleted_rows
+                    .contains(name),
+                "{name}"
+            );
+            assert_ne!(
+                row_display(&app, name),
+                Some(ItemDisplay::VersionsOnly),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_listing_without_the_row_keeps_it_syncing() {
+        let (mut app, mut rx) = undeleting();
+        start_row(&mut app, &mut rx, "old");
+        let both = ["old/a.md", "old/sub/b.md"];
+        undeleted(&mut app, "old", true, undelete_done(&both, &both, &[], &[]));
+        handle_api_response(
+            &mut app,
+            ApiResponse::BrowseResult {
+                folder_id: "f1".to_string(),
+                prefix: None,
+                items: Ok(vec![file_item("a.txt"), dir_item("docs")]),
+                requested_at: Instant::now(),
+            },
+        );
+        assert_eq!(pending_kind(&app, "old"), Some(PendingKind::Undeleting));
+        assert_eq!(
+            row_display(&app, "old"),
+            Some(ItemDisplay::State(SyncState::Syncing))
+        );
+    }
+
+    #[test]
+    fn test_finish_undelete_without_restores_drops_row() {
+        let both = ["old/a.md", "old/sub/b.md"];
+        for outcome in [
+            undelete_done(&[], &[], &both, &[]),
+            undelete_done(&[], &[], &[], &both),
+            UndeleteOutcome::Failed("folder is paused".to_string()),
+        ] {
+            let (mut app, mut rx) = undeleting();
+            start_row(&mut app, &mut rx, "old");
+            app.finish_undelete("f1", "old", &outcome);
+            assert!(
+                !app.model.pending.undeleting_at_or_below("f1", "old"),
+                "{outcome:?}"
+            );
+            assert_eq!(undelete_follow_ups(&mut rx), (1, 1, 0), "{outcome:?}");
+            assert_eq!(
+                row_display(&app, "old"),
+                Some(ItemDisplay::VersionsOnly),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_undeleted_reply_toasts() {
+        let (mut app, _rx) = undeleting();
+        let paused = || UndeleteOutcome::Failed("folder is paused".to_string());
+        for (path, is_dir, outcome, expected) in [
+            (
+                "old",
+                true,
+                undelete_done(&["old/a.md", "old/sub/b.md"], &[], &[], &[]),
+                ("Restored 2 files in old/", ToastKind::Success),
+            ),
+            (
+                "notes.md",
+                false,
+                paused(),
+                (
+                    "Failed to restore notes.md: folder is paused",
+                    ToastKind::Error,
+                ),
+            ),
+            (
+                "docs/gone2.md",
+                false,
+                paused(),
+                (
+                    "Failed to restore gone2.md: folder is paused",
+                    ToastKind::Error,
+                ),
+            ),
+            (
+                "docs/old",
+                true,
+                undelete_done(&[], &[], &["docs/old/a.md"], &[]),
+                ("Nothing to restore in old/", ToastKind::Warning),
+            ),
+            (
+                "docs/old",
+                true,
+                undelete_done(&["docs/old/a.md"], &[], &[], &["docs/old/sub/x.md"]),
+                (
+                    "Restored 1 of 2 files in old/. sub/x.md: denied",
+                    ToastKind::Error,
+                ),
+            ),
+            (
+                "old",
+                true,
+                UndeleteOutcome::NoAnswer("operation timed out".to_string()),
+                (
+                    "No answer from Syncthing for old/. It may still be restoring.",
+                    ToastKind::Warning,
+                ),
+            ),
+        ] {
+            app.model.ui.toast = None;
+            undeleted(&mut app, path, is_dir, outcome);
+            assert_eq!(
+                toast(&app),
+                Some((expected.0.to_string(), expected.1)),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_undeleted_reply_after_leaving_folder() {
+        let (mut app, mut rx) = undeleting();
+        select_row(&mut app, "old");
+        let target = app.undelete_target().expect("deleted row");
+        app.start_undelete(&target);
+        while rx.try_recv().is_ok() {}
+
+        app.clear_versions_filter(false, None);
+        app.drop_folder_versions();
+        app.model.navigation.breadcrumb_trail.clear();
+        app.model.navigation.focus_level = 0;
+
+        let both = ["old/a.md", "old/sub/b.md"];
+        undeleted(&mut app, "old", true, undelete_done(&both, &both, &[], &[]));
+        assert_eq!(
+            toast(&app),
+            Some(("Restored 2 files in old/".to_string(), ToastKind::Success))
+        );
+        for path in both {
+            assert_eq!(pending_kind(&app, path), None, "{path}");
+        }
+        let row = app.model.pending.get("f1", "old").expect("row change");
+        assert!(row.deadline.is_some());
+        assert_eq!(undelete_follow_ups(&mut rx), (1, 1, 0));
+    }
+
+    // ========================================
+    // `u` ON ROWS
+    // ========================================
+
+    fn undelete_requests(rx: &mut UnboundedReceiver<ApiRequest>) -> Vec<ApiRequest> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|req| matches!(req, ApiRequest::UndeleteFromVersions { .. }))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_u_on_deleted_file_restores_at_once() {
+        let (mut app, mut rx) = undeleting();
+        select_row(&mut app, "gone.md");
+        press(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            toast(&app),
+            Some((
+                format!("Restoring gone.md from {}\u{2026}", saved(GONE_TIME)),
+                ToastKind::Success
+            ))
+        );
+        let sent = undelete_requests(&mut rx);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(app.model.ui.confirm_action.is_none());
+        assert!(app.model.pending.undeleting_at_or_below("f1", "gone.md"));
+    }
+
+    #[tokio::test]
+    async fn test_u_on_deleted_folder_confirms() {
+        let (mut app, mut rx) = undeleting();
+        select_row(&mut app, "old");
+        press(&mut app, KeyCode::Char('u')).await;
+        match &app.model.ui.confirm_action {
+            Some(ConfirmAction::UndeleteFolder {
+                target,
+                receive_only,
+            }) => {
+                assert_eq!(target.paths.len(), 2);
+                assert_eq!(target.label, "old/");
+                assert!(!receive_only);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(undelete_requests(&mut rx).is_empty());
+
+        press(&mut app, KeyCode::Char('y')).await;
+        assert!(app.model.ui.confirm_action.is_none());
+        assert_eq!(
+            toast(&app),
+            Some((
+                "Restoring 2 files in old/\u{2026}".to_string(),
+                ToastKind::Success
+            ))
+        );
+        assert_eq!(undelete_requests(&mut rx).len(), 1);
+
+        for key in [KeyCode::Char('n'), KeyCode::Esc] {
+            let (mut app, mut rx) = undeleting();
+            select_row(&mut app, "old");
+            press(&mut app, KeyCode::Char('u')).await;
+            press(&mut app, key).await;
+            assert!(app.model.ui.confirm_action.is_none(), "{key:?}");
+            assert!(undelete_requests(&mut rx).is_empty(), "{key:?}");
+            assert!(!app.model.pending.undeleting_at_or_below("f1", "old"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_u_on_deleted_folder_in_receive_only_folder() {
+        let (mut app, mut rx) = undeleting_receive_only();
+        select_row(&mut app, "old");
+        press(&mut app, KeyCode::Char('u')).await;
+        match &app.model.ui.confirm_action {
+            Some(ConfirmAction::UndeleteFolder {
+                target,
+                receive_only,
+            }) => {
+                assert_eq!(target.label, "old/");
+                assert!(*receive_only);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(undelete_requests(&mut rx).is_empty());
+
+        press(&mut app, KeyCode::Char('y')).await;
+        let sent = undelete_requests(&mut rx);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ApiRequest::UndeleteFromVersions {
+                    receive_only: true,
+                    ..
+                }]
+            ),
+            "{sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_u_twice_on_same_row() {
+        let (mut app, mut rx) = undeleting();
+        select_row(&mut app, "old");
+        press(&mut app, KeyCode::Char('u')).await;
+        press(&mut app, KeyCode::Char('y')).await;
+        assert_eq!(undelete_requests(&mut rx).len(), 1);
+
+        app.model.ui.toast = None;
+        press(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            toast(&app),
+            Some((
+                "old/ is already being restored".to_string(),
+                ToastKind::Info
+            ))
+        );
+        assert!(app.model.ui.confirm_action.is_none());
+        assert!(undelete_requests(&mut rx).is_empty());
+
+        select_row(&mut app, "gone.md");
+        press(&mut app, KeyCode::Char('u')).await;
+        press(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            toast(&app),
+            Some((
+                "gone.md is already being restored".to_string(),
+                ToastKind::Info
+            ))
+        );
+        assert_eq!(undelete_requests(&mut rx).len(), 1);
+    }
+
+    fn previewing_restore(app: &mut App, path: &str) {
+        app.model.ui.restore_in_flight = Some(RestoreInFlight {
+            folder_id: "f1".to_string(),
+            path: path.to_string(),
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            saved: saved(GONE_TIME),
+            version_time: GONE_TIME.to_string(),
+            trash_can_nested: false,
+        });
+    }
+
+    #[tokio::test]
+    async fn test_u_on_deleted_row_while_a_preview_restore_runs_below() {
+        for (row, restoring, label) in [
+            ("gone.md", "gone.md", "gone.md"),
+            ("old", "old/sub/b.md", "old/"),
+        ] {
+            let (mut app, mut rx) = undeleting();
+            previewing_restore(&mut app, restoring);
+            select_row(&mut app, row);
+            press(&mut app, KeyCode::Char('u')).await;
+            assert_eq!(
+                toast(&app),
+                Some((
+                    format!("{label} is already being restored"),
+                    ToastKind::Info
+                )),
+                "{row}"
+            );
+            assert!(app.model.ui.confirm_action.is_none(), "{row}");
+            assert!(undelete_requests(&mut rx).is_empty(), "{row}");
+            assert!(
+                !app.model.pending.undeleting_at_or_below("f1", row),
+                "{row}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_u_on_deleted_file_while_another_preview_restore_runs() {
+        let (mut app, mut rx) = undeleting();
+        previewing_restore(&mut app, "old2/gone.md");
+        select_row(&mut app, "gone.md");
+        press(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(undelete_requests(&mut rx).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_rescan_reply_does_not_expire_running_undelete() {
+        let (mut app, mut rx) = undeleting();
+        select_row(&mut app, "gone.md");
+        press(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(undelete_requests(&mut rx).len(), 1);
+
+        rescan_reply(&mut app, "f1");
+        app.expire_pending(Instant::now() + PATH_DEADLINE + Duration::from_secs(1));
+        assert_eq!(pending_kind(&app, "gone.md"), Some(PendingKind::Undeleting));
+
+        app.model.ui.toast = None;
+        press(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            toast(&app),
+            Some((
+                "gone.md is already being restored".to_string(),
+                ToastKind::Info
+            ))
+        );
+        assert!(undelete_requests(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_u_on_existing_row_keeps_undelete_rules() {
+        let (mut app, mut rx) = undeleting();
+        select_row(&mut app, "a.txt");
+        press(&mut app, KeyCode::Char('u')).await;
+        assert_eq!(
+            toast(&app),
+            Some((
+                "Only files deleted on this device can be undeleted".to_string(),
+                ToastKind::Warning
+            ))
+        );
+        assert!(undelete_requests(&mut rx).is_empty());
     }
 }

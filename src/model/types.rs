@@ -269,6 +269,11 @@ pub enum ConfirmAction {
         receive_only: bool,
         trash_can_nested: bool,
     },
+    /// Restore every deleted file below a folder row from its newest saved version
+    UndeleteFolder {
+        target: UndeleteTarget,
+        receive_only: bool,
+    },
 }
 
 /// A restore request sent and not yet answered
@@ -280,6 +285,19 @@ pub struct RestoreInFlight {
     pub saved: String,
     pub version_time: String,
     pub trash_can_nested: bool,
+}
+
+/// A deleted row to restore from its newest saved versions. `path` has no trailing slash;
+/// `label` is the file name, or the folder name with a trailing `/`. `paths` are the held
+/// versions' paths at or below `path`; `saved` is when a file's newest version was saved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UndeleteTarget {
+    pub folder_id: String,
+    pub path: String,
+    pub label: String,
+    pub is_dir: bool,
+    pub paths: Vec<String>,
+    pub saved: Option<String>,
 }
 
 /// The open preview's sync details are to be fetched again once the rescan after a restore

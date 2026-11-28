@@ -8,9 +8,11 @@ use tokio::time::{Duration, interval};
 
 use crate::api::{
     BrowseItem, ConnectionStats, Device, FileDetails, FileVersion, FolderStatus, LocalChangedFile,
-    LogLine, NeedResponse, SyncthingClient, SystemStatus, VersionsError,
+    LogLine, NeedResponse, RestoreError, SyncthingClient, SystemStatus, VersionsError,
 };
-use crate::logic::versions::has_version_at;
+use crate::logic::versions::{
+    UndeleteOutcome, UndeleteResult, has_version_at, newest_first, newest_time, paths_below,
+};
 use crate::utils;
 
 fn log_debug(msg: &str) {
@@ -186,6 +188,16 @@ pub enum ApiRequest {
         path: String,
         version_time: String,
     },
+    /// Restores a deleted file, or every deleted file below a folder, from its newest saved
+    /// version: lists versions, skips what Syncthing already has, posts the rest in one batch,
+    /// rescans and reports which restored paths are back.
+    UndeleteFromVersions {
+        folder_id: String,
+        path: String,
+        is_dir: bool,
+        /// A folder's non-deleted local changes count as present too
+        receive_only: bool,
+    },
 }
 
 impl ApiRequest {
@@ -224,12 +236,12 @@ impl ApiRequest {
                 folder_id: folder_id.clone(),
             },
             // Write operations don't deduplicate
-            ApiRequest::RescanFolder { .. } | ApiRequest::RestoreVersion { .. } => {
-                RequestKey::Browse {
-                    folder_id: format!("write-{:?}", std::time::Instant::now()),
-                    prefix: None,
-                }
-            }
+            ApiRequest::RescanFolder { .. }
+            | ApiRequest::RestoreVersion { .. }
+            | ApiRequest::UndeleteFromVersions { .. } => RequestKey::Browse {
+                folder_id: format!("write-{:?}", std::time::Instant::now()),
+                prefix: None,
+            },
             ApiRequest::GetSystemStatus => RequestKey::SystemStatus,
             ApiRequest::GetVersion => RequestKey::Version,
             ApiRequest::GetConnectionStats => RequestKey::ConnectionStats,
@@ -366,6 +378,13 @@ pub enum ApiResponse {
         folder_id: String,
         path: String,
         outcome: RestoreOutcome,
+    },
+
+    Undeleted {
+        folder_id: String,
+        path: String,
+        is_dir: bool,
+        outcome: UndeleteOutcome,
     },
 }
 
@@ -742,8 +761,158 @@ impl ApiService {
                     outcome,
                 }
             }
+
+            ApiRequest::UndeleteFromVersions {
+                folder_id,
+                path,
+                is_dir,
+                receive_only,
+            } => {
+                let outcome =
+                    undelete_from_versions(client, &folder_id, &path, is_dir, receive_only).await;
+                log_debug(&format!(
+                    "Undelete of {} in {}: {:?}",
+                    path, folder_id, outcome
+                ));
+                ApiResponse::Undeleted {
+                    folder_id,
+                    path,
+                    is_dir,
+                    outcome,
+                }
+            }
         }
     }
+}
+
+/// Files among `candidates` that Syncthing has. A folder is read with one recursive browse of
+/// the global state, plus the local changes of a Receive Only folder, whose local additions
+/// are invalid globally; a file with its FileInfo.
+async fn present_among(
+    client: &SyncthingClient,
+    folder_id: &str,
+    path: &str,
+    is_dir: bool,
+    receive_only: bool,
+    candidates: &[String],
+) -> Result<HashSet<String>> {
+    if is_dir {
+        let mut listed: HashSet<String> = client
+            .browse_tree_paths(folder_id, path)
+            .await?
+            .into_iter()
+            .collect();
+        if receive_only {
+            let below = format!("{path}/");
+            listed.extend(
+                client
+                    .get_local_changed_entries(folder_id)
+                    .await?
+                    .into_iter()
+                    .filter(|change| !change.deleted && change.name.starts_with(&below))
+                    .map(|change| change.name),
+            );
+        }
+        Ok(candidates
+            .iter()
+            .filter(|c| listed.contains(*c))
+            .cloned()
+            .collect())
+    } else if client.file_present(folder_id, path).await? {
+        Ok(candidates.iter().cloned().collect())
+    } else {
+        Ok(HashSet::new())
+    }
+}
+
+async fn undelete_from_versions(
+    client: &SyncthingClient,
+    folder_id: &str,
+    path: &str,
+    is_dir: bool,
+    receive_only: bool,
+) -> UndeleteOutcome {
+    let versions = match client.get_folder_versions(folder_id).await {
+        Ok(map) => newest_first(map),
+        Err(VersionsError::NoVersioner) => {
+            return UndeleteOutcome::Failed("folder has no versioner".to_string());
+        }
+        Err(VersionsError::Paused) => {
+            return UndeleteOutcome::Failed("folder is paused".to_string());
+        }
+        Err(VersionsError::Failed(reason)) => return UndeleteOutcome::Failed(reason),
+    };
+    let candidates = if is_dir {
+        paths_below(&versions, path)
+    } else {
+        vec![path.to_string()]
+    };
+    let present =
+        match present_among(client, folder_id, path, is_dir, receive_only, &candidates).await {
+            Ok(present) => present,
+            Err(e) => return UndeleteOutcome::Failed(format!("{e:#}")),
+        };
+
+    let mut result = UndeleteResult::default();
+    let mut to_post = std::collections::BTreeMap::new();
+    for candidate in candidates {
+        match newest_time(&versions, &candidate) {
+            Some(time) if !present.contains(&candidate) => {
+                to_post.insert(candidate, time.to_string());
+            }
+            _ => result.skipped.push(candidate),
+        }
+    }
+    if to_post.is_empty() {
+        return UndeleteOutcome::Done(result);
+    }
+
+    let bytes: u64 = to_post
+        .keys()
+        .filter_map(|p| versions.get(p)?.first())
+        .map(|v| v.size)
+        .sum();
+    let timeout = crate::api::batch_restore_timeout(to_post.len(), bytes);
+    let reply = client
+        .restore_folder_versions(folder_id, &to_post, timeout)
+        .await;
+    if let Err(e) = client.rescan_paths(folder_id, &[path.to_string()]).await {
+        log_debug(&format!(
+            "Rescan of {} in {} failed: {}",
+            path, folder_id, e
+        ));
+    }
+    let failures = match reply {
+        Ok(failures) => failures,
+        Err(RestoreError::Rejected(reason)) => return UndeleteOutcome::Failed(reason),
+        Err(RestoreError::NoAnswer(reason)) => return UndeleteOutcome::NoAnswer(reason),
+    };
+
+    for posted in to_post.keys() {
+        match failures.get(posted) {
+            Some(reason) => result.failed.push((posted.clone(), reason.clone())),
+            None => result.restored.push(posted.clone()),
+        }
+    }
+    if !result.restored.is_empty()
+        && let Ok(back) = present_among(
+            client,
+            folder_id,
+            path,
+            is_dir,
+            receive_only,
+            &result.restored,
+        )
+        .await
+    {
+        result.present = result
+            .restored
+            .iter()
+            .filter(|p| back.contains(*p))
+            .cloned()
+            .collect();
+    }
+    UndeleteOutcome::Done(result)
 }
 
 /// Spawn the API service worker
@@ -983,6 +1152,391 @@ mod tests {
             folder_id: "notes".to_string(),
             path: "a".to_string(),
             version_time: "t".to_string(),
+        };
+        assert_eq!(req().priority(), Priority::High);
+        let first = req().key();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_ne!(first, req().key());
+    }
+
+    // ========================================
+    // UNDELETE
+    // ========================================
+
+    const OLD_VERSIONS: &str = r#"{"old/a.md":[{"versionTime":"2026-11-27T10:00:00Z","modTime":"2026-11-27T09:00:00Z","size":1},{"versionTime":"2026-11-27T12:00:00Z","modTime":"2026-11-27T09:00:00Z","size":1}],"old/b.md":[{"versionTime":"2026-11-27T11:00:00Z","modTime":"2026-11-27T09:00:00Z","size":1}]}"#;
+    const BROWSE_BOTH: &str = r#"[{"name":"a.md","type":"FILE_INFO_TYPE_FILE"},{"name":"b.md","type":"FILE_INFO_TYPE_FILE"}]"#;
+    const BROWSE_A: &str = r#"[{"name":"a.md","type":"FILE_INFO_TYPE_FILE"}]"#;
+
+    async fn run_undelete(
+        responses: Vec<(&'static str, &'static str)>,
+        path: &str,
+        is_dir: bool,
+    ) -> (
+        UndeleteOutcome,
+        tokio::sync::mpsc::UnboundedReceiver<crate::test_http::RecordedRequest>,
+    ) {
+        run_undelete_in(responses, path, is_dir, false).await
+    }
+
+    async fn run_undelete_in(
+        responses: Vec<(&'static str, &'static str)>,
+        path: &str,
+        is_dir: bool,
+        receive_only: bool,
+    ) -> (
+        UndeleteOutcome,
+        tokio::sync::mpsc::UnboundedReceiver<crate::test_http::RecordedRequest>,
+    ) {
+        let (url, requests) = crate::test_http::spawn_recording_stub(responses).await;
+        let client = SyncthingClient::new(url, "key".to_string());
+        let response = ApiService::execute_request(
+            &client,
+            ApiRequest::UndeleteFromVersions {
+                folder_id: "notes".to_string(),
+                path: path.to_string(),
+                is_dir,
+                receive_only,
+            },
+        )
+        .await;
+        match response {
+            ApiResponse::Undeleted {
+                folder_id,
+                path: reply_path,
+                is_dir: reply_is_dir,
+                outcome,
+            } => {
+                assert_eq!(folder_id, "notes");
+                assert_eq!(reply_path, path);
+                assert_eq!(reply_is_dir, is_dir);
+                (outcome, requests)
+            }
+            other => panic!("unexpected response {other:?}"),
+        }
+    }
+
+    fn drain(
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<crate::test_http::RecordedRequest>,
+    ) -> Vec<crate::test_http::RecordedRequest> {
+        let mut all = Vec::new();
+        while let Ok(r) = requests.try_recv() {
+            all.push(r);
+        }
+        all
+    }
+
+    #[tokio::test]
+    async fn test_undelete_folder_posts_newest_after_checks() {
+        let (outcome, mut requests) = run_undelete(
+            vec![
+                ("200 OK", OLD_VERSIONS),
+                ("200 OK", "[]"),
+                ("200 OK", "{}"),
+                ("200 OK", ""),
+                ("200 OK", BROWSE_BOTH),
+            ],
+            "old",
+            true,
+        )
+        .await;
+        let paths = vec!["old/a.md".to_string(), "old/b.md".to_string()];
+        assert_eq!(
+            outcome,
+            UndeleteOutcome::Done(UndeleteResult {
+                restored: paths.clone(),
+                present: paths,
+                ..Default::default()
+            })
+        );
+        let sent = drain(&mut requests);
+        let lines: Vec<&str> = sent.iter().map(|r| r.line.as_str()).collect();
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert!(lines[0].starts_with("GET /rest/folder/versions?folder=notes"));
+        assert!(lines[1].starts_with("GET /rest/db/browse?folder=notes&prefix=old%2F"));
+        assert!(lines[2].starts_with("POST /rest/folder/versions?folder=notes"));
+        assert!(lines[3].starts_with("POST /rest/db/scan?folder=notes&sub=old "));
+        assert!(lines[4].starts_with("GET /rest/db/browse?folder=notes&prefix=old%2F"));
+        let body: serde_json::Value = serde_json::from_str(&sent[2].body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "old/a.md": "2026-11-27T12:00:00Z",
+                "old/b.md": "2026-11-27T11:00:00Z"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_undelete_skips_present_and_versionless() {
+        let versions = r#"{"old/a.md":[{"versionTime":"2026-11-27T10:00:00Z","modTime":"2026-11-27T09:00:00Z","size":1}],"old/b.md":[{"versionTime":"2026-11-27T11:00:00Z","modTime":"2026-11-27T09:00:00Z","size":1}],"old/c.md":[]}"#;
+        let (outcome, mut requests) = run_undelete(
+            vec![
+                ("200 OK", versions),
+                ("200 OK", BROWSE_A),
+                ("200 OK", "{}"),
+                ("200 OK", ""),
+                ("200 OK", BROWSE_BOTH),
+            ],
+            "old",
+            true,
+        )
+        .await;
+        let UndeleteOutcome::Done(result) = outcome else {
+            panic!("expected Done");
+        };
+        assert_eq!(
+            result.skipped,
+            vec!["old/a.md".to_string(), "old/c.md".to_string()]
+        );
+        assert_eq!(result.restored, vec!["old/b.md".to_string()]);
+        let sent = drain(&mut requests);
+        let body: serde_json::Value = serde_json::from_str(&sent[2].body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"old/b.md": "2026-11-27T11:00:00Z"})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_undelete_nothing_left_posts_nothing() {
+        let (outcome, mut requests) = run_undelete(
+            vec![("200 OK", OLD_VERSIONS), ("200 OK", BROWSE_BOTH)],
+            "old",
+            true,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            UndeleteOutcome::Done(UndeleteResult {
+                skipped: vec!["old/a.md".to_string(), "old/b.md".to_string()],
+                ..Default::default()
+            })
+        );
+        let sent = drain(&mut requests);
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|r| r.line.starts_with("GET ")));
+    }
+
+    #[tokio::test]
+    async fn test_undelete_file_uses_file_info() {
+        let (outcome, mut requests) = run_undelete(
+            vec![
+                ("200 OK", IDEAS_VERSIONS),
+                ("404 Not Found", "no such object in the index\n"),
+                ("200 OK", r#"{"notes/ideas.md":"denied"}"#),
+                ("200 OK", ""),
+            ],
+            "notes/ideas.md",
+            false,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            UndeleteOutcome::Done(UndeleteResult {
+                failed: vec![("notes/ideas.md".to_string(), "denied".to_string())],
+                ..Default::default()
+            })
+        );
+        let sent = drain(&mut requests);
+        let lines: Vec<&str> = sent.iter().map(|r| r.line.as_str()).collect();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[1].starts_with("GET /rest/db/file?folder=notes&file=notes%2Fideas.md"));
+        assert!(lines[2].starts_with("POST /rest/folder/versions"));
+        assert!(lines[3].starts_with("POST /rest/db/scan?folder=notes"));
+    }
+
+    const IDEAS_VERSIONS: &str = r#"{"notes/ideas.md":[{"versionTime":"2026-11-27T12:00:00Z","modTime":"2026-11-27T09:00:00Z","size":1}]}"#;
+
+    #[tokio::test]
+    async fn test_undelete_presence_error_posts_nothing() {
+        for (path, is_dir, versions) in [
+            ("old", true, OLD_VERSIONS),
+            ("notes/ideas.md", false, IDEAS_VERSIONS),
+        ] {
+            let (outcome, mut requests) = run_undelete(
+                vec![
+                    ("200 OK", versions),
+                    ("500 Internal Server Error", "database is closed\n"),
+                ],
+                path,
+                is_dir,
+            )
+            .await;
+            assert!(
+                matches!(&outcome, UndeleteOutcome::Failed(reason)
+                    if reason.contains("database is closed")),
+                "{path}: {outcome:?}"
+            );
+            let sent = drain(&mut requests);
+            assert_eq!(sent.len(), 2, "{path}: {sent:?}");
+            assert!(sent.iter().all(|r| r.line.starts_with("GET ")), "{sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_undelete_receive_only_counts_local_additions() {
+        let before = r#"{"files":[{"name":"old/a.md","deleted":false},{"name":"old/b.md","deleted":true},{"name":"old2/x.md","deleted":false}]}"#;
+        let after = r#"{"files":[{"name":"old/a.md","deleted":false},{"name":"old/b.md","deleted":false}]}"#;
+        let (outcome, mut requests) = run_undelete_in(
+            vec![
+                ("200 OK", OLD_VERSIONS),
+                ("200 OK", "[]"),
+                ("200 OK", before),
+                ("200 OK", "{}"),
+                ("200 OK", ""),
+                ("200 OK", "[]"),
+                ("200 OK", after),
+            ],
+            "old",
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            UndeleteOutcome::Done(UndeleteResult {
+                restored: vec!["old/b.md".to_string()],
+                skipped: vec!["old/a.md".to_string()],
+                present: vec!["old/b.md".to_string()],
+                ..Default::default()
+            })
+        );
+        let sent = drain(&mut requests);
+        let lines: Vec<&str> = sent.iter().map(|r| r.line.as_str()).collect();
+        assert_eq!(lines.len(), 7, "{lines:?}");
+        assert!(lines[2].starts_with("GET /rest/db/localchanged?folder=notes"));
+        assert!(lines[3].starts_with("POST /rest/folder/versions?folder=notes"));
+        assert!(lines[6].starts_with("GET /rest/db/localchanged?folder=notes"));
+        let body: serde_json::Value = serde_json::from_str(&sent[3].body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"old/b.md": "2026-11-27T11:00:00Z"})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_undelete_receive_only_local_changes_error_posts_nothing() {
+        let (outcome, mut requests) = run_undelete_in(
+            vec![
+                ("200 OK", OLD_VERSIONS),
+                ("200 OK", "[]"),
+                ("500 Internal Server Error", "database is closed\n"),
+            ],
+            "old",
+            true,
+            true,
+        )
+        .await;
+        assert!(matches!(outcome, UndeleteOutcome::Failed(_)), "{outcome:?}");
+        let sent = drain(&mut requests);
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent.iter().all(|r| r.line.starts_with("GET ")), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn test_undelete_post_rejected_still_rescans() {
+        let (outcome, mut requests) = run_undelete(
+            vec![
+                ("200 OK", OLD_VERSIONS),
+                ("200 OK", "[]"),
+                ("500 Internal Server Error", "folder is paused\n"),
+                ("200 OK", ""),
+            ],
+            "old",
+            true,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            UndeleteOutcome::Failed("folder is paused".to_string())
+        );
+        let sent = drain(&mut requests);
+        let lines: Vec<&str> = sent.iter().map(|r| r.line.as_str()).collect();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[2].starts_with("POST /rest/folder/versions?folder=notes"));
+        assert!(lines[3].starts_with("POST /rest/db/scan?folder=notes&sub=old "));
+    }
+
+    #[tokio::test]
+    async fn test_undelete_file_missing_from_fresh_list() {
+        let (outcome, mut requests) = run_undelete(
+            vec![
+                ("200 OK", OLD_VERSIONS),
+                ("404 Not Found", "no such object in the index\n"),
+            ],
+            "notes/ideas.md",
+            false,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            UndeleteOutcome::Done(UndeleteResult {
+                skipped: vec!["notes/ideas.md".to_string()],
+                ..Default::default()
+            })
+        );
+        assert!(
+            drain(&mut requests)
+                .iter()
+                .all(|r| !r.line.starts_with("POST ")),
+        );
+        assert_eq!(
+            crate::logic::versions::undelete_outcome_toast(
+                "ideas.md",
+                "notes/ideas.md",
+                false,
+                &outcome
+            ),
+            crate::logic::versions::Toast::Warning("Nothing to restore for ideas.md".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_undelete_post_without_answer_still_rescans() {
+        let (outcome, mut requests) = run_undelete(
+            vec![
+                ("200 OK", OLD_VERSIONS),
+                ("200 OK", "[]"),
+                (crate::test_http::DROP_CONNECTION, ""),
+                ("200 OK", ""),
+            ],
+            "old",
+            true,
+        )
+        .await;
+        assert!(
+            matches!(&outcome, UndeleteOutcome::NoAnswer(reason) if !reason.is_empty()),
+            "{outcome:?}"
+        );
+        let sent = drain(&mut requests);
+        let lines: Vec<&str> = sent.iter().map(|r| r.line.as_str()).collect();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[2].starts_with("POST /rest/folder/versions?folder=notes"));
+        assert!(lines[3].starts_with("POST /rest/db/scan?folder=notes"));
+    }
+
+    #[tokio::test]
+    async fn test_undelete_versions_error_fails() {
+        let (outcome, mut requests) = run_undelete(
+            vec![("500 Internal Server Error", "folder is paused")],
+            "old",
+            true,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            UndeleteOutcome::Failed("folder is paused".to_string())
+        );
+        assert_eq!(drain(&mut requests).len(), 1);
+    }
+
+    #[test]
+    fn test_undelete_request_is_high_priority_and_never_deduplicated() {
+        let req = || ApiRequest::UndeleteFromVersions {
+            folder_id: "notes".to_string(),
+            path: "old".to_string(),
+            is_dir: true,
+            receive_only: false,
         };
         assert_eq!(req().priority(), Priority::High);
         let first = req().key();

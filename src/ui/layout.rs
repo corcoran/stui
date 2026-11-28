@@ -31,7 +31,7 @@ pub fn calculate_layout(
     can_restore: bool,
     status_height: u16,
     search_visible: bool,
-    can_undelete: bool,
+    undelete: Option<super::legend::UndeleteHint>,
     active_filter: super::legend::ActiveFilter,
 ) -> LayoutInfo {
     // Calculate dynamic legend height based on terminal width and content
@@ -43,7 +43,7 @@ pub fn calculate_layout(
         can_restore,
         search_visible, // search_mode (approximation for layout)
         search_visible, // has_search_query (approximation for layout)
-        can_undelete,
+        undelete,
         active_filter,
     );
 

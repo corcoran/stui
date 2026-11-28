@@ -19,6 +19,8 @@ pub enum PendingKind {
     },
     Unignored,
     Restoring,
+    /// A file being restored from its saved versions
+    Undeleting,
     /// A local addition or edit a folder revert is undoing
     Reverting,
 }
@@ -27,8 +29,8 @@ pub enum PendingKind {
 pub struct PendingChange {
     pub kind: PendingKind,
     pub started: Instant,
-    /// None until the rescan or revert that follows the action returns; never set for
-    /// `Restoring`
+    /// None until the rescan or revert that follows the action returns (the undelete reply
+    /// for `Undeleting`); never set for `Restoring`
     pub deadline: Option<Instant>,
 }
 
@@ -96,12 +98,23 @@ impl PendingChanges {
             .map(|(p, _)| p)
     }
 
-    /// Whether a `Reverting` or `Restoring` change lies below the directory `dir`
+    /// Whether an `Undeleting` change lies at `path` or below it
+    pub fn undeleting_at_or_below(&self, folder: &str, path: &str) -> bool {
+        let prefix = format!("{}/", path);
+        self.in_folder(folder).any(|(p, change)| {
+            change.kind == PendingKind::Undeleting && (p == path || p.starts_with(&prefix))
+        })
+    }
+
+    /// Whether a `Reverting`, `Restoring` or `Undeleting` change lies below the directory `dir`
     pub fn transfer_below(&self, folder: &str, dir: &str) -> bool {
         let prefix = format!("{}/", dir);
         self.in_folder(folder).any(|(path, change)| {
             path.starts_with(&prefix)
-                && matches!(change.kind, PendingKind::Reverting | PendingKind::Restoring)
+                && matches!(
+                    change.kind,
+                    PendingKind::Reverting | PendingKind::Restoring | PendingKind::Undeleting
+                )
         })
     }
 
@@ -152,15 +165,18 @@ impl PendingChanges {
         self.folders.remove(folder)
     }
 
-    /// Give each deadline-less, non-`Restoring` change of `folder` that started no later than
-    /// `rescan_returned` a deadline of `PATH_DEADLINE` after it.
+    /// Give each deadline-less change of `folder` that started no later than `rescan_returned`
+    /// a deadline of `PATH_DEADLINE` after it. `Restoring` and `Undeleting` are skipped: the
+    /// undelete reply sets `Undeleting`'s deadline.
     pub fn start_deadlines(&mut self, folder: &str, rescan_returned: Instant) {
         let Some(in_folder) = self.paths.get_mut(folder) else {
             return;
         };
         for change in in_folder.values_mut() {
-            if change.kind != PendingKind::Restoring
-                && change.deadline.is_none()
+            if !matches!(
+                change.kind,
+                PendingKind::Restoring | PendingKind::Undeleting
+            ) && change.deadline.is_none()
                 && change.started <= rescan_returned
             {
                 change.deadline = Some(rescan_returned + PATH_DEADLINE);
@@ -275,6 +291,29 @@ mod tests {
         assert!(!p.transfer_below("f", "e"));
         assert!(!p.transfer_below("f", "d/x"));
         assert!(!p.transfer_below("g", "d"));
+    }
+
+    #[test]
+    fn test_undeleting_at_or_below() {
+        let t0 = Instant::now();
+        let mut p = PendingChanges::default();
+        p.record("f", "old/a.md", PendingKind::Undeleting, t0);
+        p.record("f", "kept", PendingKind::Removed, t0);
+        assert!(p.undeleting_at_or_below("f", "old"));
+        assert!(p.undeleting_at_or_below("f", "old/a.md"));
+        assert!(!p.undeleting_at_or_below("f", "old2"));
+        assert!(!p.undeleting_at_or_below("f", "ol"));
+        assert!(!p.undeleting_at_or_below("f", "kept"));
+        assert!(!p.undeleting_at_or_below("g", "old"));
+    }
+
+    #[test]
+    fn test_transfer_below_counts_undeleting() {
+        let t0 = Instant::now();
+        let mut p = PendingChanges::default();
+        p.record("f", "d/x", PendingKind::Undeleting, t0);
+        assert!(p.transfer_below("f", "d"));
+        assert!(!p.transfer_below("f", "e"));
     }
 
     // ========================================
@@ -409,6 +448,15 @@ mod tests {
         assert_eq!(p.get("f", "late").unwrap().deadline, None);
         assert_eq!(p.get("f", "restoring").unwrap().deadline, None);
         assert_eq!(p.get("g", "other-folder").unwrap().deadline, None);
+    }
+
+    #[test]
+    fn test_start_deadlines_skips_undeleting() {
+        let t0 = Instant::now();
+        let mut p = PendingChanges::default();
+        p.record("f", "a", PendingKind::Undeleting, t0);
+        p.start_deadlines("f", ms(t0, 10));
+        assert_eq!(p.get("f", "a").unwrap().deadline, None);
     }
 
     #[test]

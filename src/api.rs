@@ -371,6 +371,48 @@ fn is_real_last_file(at: std::time::SystemTime, filename: &str) -> bool {
 }
 
 const FOLDER_VERSIONS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Bytes of posted versions per extra second of a batch restore's timeout
+const RESTORE_BYTES_PER_SECOND: u64 = 25 * 1024 * 1024;
+
+/// Time allowed for a batch restore of `files` files whose versions hold `bytes` in all:
+/// 30 s, 50 ms per file and 1 s per started 25 MB.
+pub fn batch_restore_timeout(files: usize, bytes: u64) -> std::time::Duration {
+    FOLDER_VERSIONS_TIMEOUT
+        + std::time::Duration::from_millis(50 * files as u64)
+        + std::time::Duration::from_secs(bytes.div_ceil(RESTORE_BYTES_PER_SECOND))
+}
+
+/// Why a batch restore has no per-file result
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreError {
+    /// Syncthing answered with an error status and restored nothing
+    Rejected(String),
+    /// The request or its answer failed, timeouts included. Syncthing keeps restoring after
+    /// the client gives up, so any of the files may have been restored.
+    NoAnswer(String),
+}
+
+/// One entry of an unlimited-depth `/rest/db/browse` reply.
+#[derive(Deserialize)]
+struct BrowseNode {
+    name: String,
+    #[serde(rename = "type")]
+    item_type: String,
+    #[serde(default)]
+    children: Vec<BrowseNode>,
+}
+
+fn collect_file_paths(nodes: &[BrowseNode], dir: &str, out: &mut Vec<String>) {
+    for node in nodes {
+        let path = format!("{}/{}", dir, node.name);
+        if node.item_type == "FILE_INFO_TYPE_DIRECTORY" {
+            collect_file_paths(&node.children, &path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
 const FOLDER_CONFIG_PATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -466,40 +508,119 @@ impl SyncthingClient {
         Ok(versions.unwrap_or_default())
     }
 
-    /// Restores the saved version of `path` made at `version_time`. Syncthing answers 200 with
-    /// `{path: error}` for a file that failed and 500 with plain text for a folder-level error.
+    /// Restores the saved version of `path` made at `version_time`.
     pub async fn restore_folder_version(
         &self,
         folder_id: &str,
         path: &str,
         version_time: &str,
     ) -> Result<(), String> {
+        let versions = BTreeMap::from([(path.to_string(), version_time.to_string())]);
+        let mut failures = self
+            .restore_folder_versions(folder_id, &versions, FOLDER_VERSIONS_TIMEOUT)
+            .await
+            .map_err(|e| match e {
+                RestoreError::Rejected(reason) | RestoreError::NoAnswer(reason) => reason,
+            })?;
+        match failures.remove(path) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Restores each path to its version time in one request. Syncthing answers 200 with
+    /// `{path: error}` for the files that failed (`{}` when all restored) and 500 with plain
+    /// text for a folder-level error. A 200 whose body isn't that map is `NoAnswer`, since
+    /// it says nothing about which files were restored.
+    pub async fn restore_folder_versions(
+        &self,
+        folder_id: &str,
+        versions: &BTreeMap<String, String>,
+        timeout: std::time::Duration,
+    ) -> Result<HashMap<String, String>, RestoreError> {
         let url = format!(
             "{}/rest/folder/versions?folder={}",
             self.base_url,
             urlencoding::encode(folder_id)
         );
-        let body = serde_json::json!({ path: version_time });
         let response = self
             .client
             .post(&url)
             .header("X-API-Key", &self.api_key)
-            .json(&body)
-            .timeout(FOLDER_VERSIONS_TIMEOUT)
+            .json(versions)
+            .timeout(timeout)
             .send()
             .await
-            .map_err(|e| format!("{e:#}"))?;
+            .map_err(|e| RestoreError::NoAnswer(format!("{e:#}")))?;
         let status = response.status();
-        let text = response.text().await.map_err(|e| format!("{e:#}"))?;
+        let text = response
+            .text()
+            .await
+            .map_err(|e| RestoreError::NoAnswer(format!("{e:#}")))?;
         if !status.is_success() {
-            return Err(text.trim().to_string());
+            return Err(RestoreError::Rejected(text.trim().to_string()));
         }
         let failures: Option<HashMap<String, String>> =
-            serde_json::from_str(&text).map_err(|e| format!("{e:#}"))?;
-        match failures.and_then(|f| f.get(path).cloned()) {
-            Some(error) => Err(error),
-            None => Ok(()),
+            serde_json::from_str(&text).map_err(|e| RestoreError::NoAnswer(format!("{e:#}")))?;
+        Ok(failures.unwrap_or_default())
+    }
+
+    /// Every file under `dir` (relative to the folder root), found with one unlimited-depth
+    /// browse. Directories are left out.
+    pub async fn browse_tree_paths(&self, folder_id: &str, dir: &str) -> Result<Vec<String>> {
+        let url = format!(
+            "{}/rest/db/browse?folder={}&prefix={}",
+            self.base_url,
+            urlencoding::encode(folder_id),
+            urlencoding::encode(&format!("{}/", dir.trim_end_matches('/')))
+        );
+        let response = self
+            .client
+            .get(&url)
+            .header("X-API-Key", &self.api_key)
+            .send()
+            .await
+            .context("Failed to browse folder")?;
+        let status = response.status();
+        let text = response.text().await.context("Failed to read response")?;
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("API error: {}", text.trim()));
         }
+        let tree: Vec<BrowseNode> =
+            serde_json::from_str(&text).context("Failed to parse browse response")?;
+        let mut paths = Vec::new();
+        collect_file_paths(&tree, dir.trim_end_matches('/'), &mut paths);
+        Ok(paths)
+    }
+
+    /// True when the folder's global or local entry for `path` exists and isn't deleted. A
+    /// Receive Only folder's local additions are invalid globally and exist only as local
+    /// entries.
+    pub async fn file_present(&self, folder_id: &str, path: &str) -> Result<bool> {
+        let url = format!(
+            "{}/rest/db/file?folder={}&file={}",
+            self.base_url,
+            urlencoding::encode(folder_id),
+            urlencoding::encode(path)
+        );
+        let response = self
+            .client
+            .get(&url)
+            .header("X-API-Key", &self.api_key)
+            .send()
+            .await
+            .context("Failed to fetch file info")?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(anyhow::anyhow!("API error: {} - {}", status, text.trim()));
+        }
+        let details: FileDetails = response.json().await.context("Failed to parse file info")?;
+        let live = |entry: Option<FileInfo>| entry.is_some_and(|e| !e.deleted);
+        Ok(live(details.global) || live(details.local))
     }
 
     pub async fn browse_folder(
@@ -1925,5 +2046,229 @@ mod tests {
     async fn test_restore_null_body_is_ok() {
         let (result, _) = restore("200 OK", "null", "a.md", "2026-11-27T14:30:05+01:00").await;
         assert_eq!(result, Ok(()));
+    }
+
+    // ========================================
+    // BATCH RESTORE AND PRESENCE
+    // ========================================
+
+    async fn batch_restore(
+        status: &'static str,
+        body: &'static str,
+        versions: &[(&str, &str)],
+    ) -> (
+        Result<HashMap<String, String>, RestoreError>,
+        crate::test_http::RecordedRequest,
+    ) {
+        let (url, mut requests) =
+            crate::test_http::spawn_recording_stub(vec![(status, body)]).await;
+        let client = SyncthingClient::new(url, "key".to_string());
+        let map: BTreeMap<String, String> = versions
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect();
+        let result = client
+            .restore_folder_versions("my notes", &map, std::time::Duration::from_secs(5))
+            .await;
+        (result, requests.recv().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_batch_restore_body_names_every_path() {
+        let versions = [
+            ("old/a.md", "2026-11-27T14:30:05+01:00"),
+            ("old/sub/b.md", "2026-11-26T09:00:00+01:00"),
+        ];
+        let (result, request) = batch_restore("200 OK", "{}", &versions).await;
+        assert_eq!(result, Ok(HashMap::new()));
+        assert_eq!(
+            request.line,
+            "POST /rest/folder/versions?folder=my%20notes HTTP/1.1"
+        );
+        let body: BTreeMap<String, String> = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body.len(), 2);
+        assert_eq!(body["old/a.md"], "2026-11-27T14:30:05+01:00");
+        assert_eq!(body["old/sub/b.md"], "2026-11-26T09:00:00+01:00");
+    }
+
+    #[tokio::test]
+    async fn test_batch_restore_per_file_errors() {
+        let versions = [("old/a.md", "t1"), ("old/b.md", "t2")];
+        let (result, _) = batch_restore("200 OK", r#"{"old/a.md":"denied"}"#, &versions).await;
+        let failures = result.unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures["old/a.md"], "denied");
+    }
+
+    #[tokio::test]
+    async fn test_batch_restore_500_is_err() {
+        let (result, _) = batch_restore(
+            "500 Internal Server Error",
+            "folder is paused\n",
+            &[("a.md", "t")],
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(RestoreError::Rejected("folder is paused".to_string()))
+        );
+    }
+
+    async fn restore_without_answer(url: String) -> Result<HashMap<String, String>, RestoreError> {
+        let client = SyncthingClient::new(url, "key".to_string());
+        let map = BTreeMap::from([("a.md".to_string(), "t".to_string())]);
+        client
+            .restore_folder_versions("my notes", &map, std::time::Duration::from_millis(200))
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_batch_restore_timeout_is_no_answer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let result = restore_without_answer(url).await;
+        assert!(
+            matches!(&result, Err(RestoreError::NoAnswer(reason)) if !reason.is_empty()),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_batch_restore_closed_port_is_no_answer() {
+        // Bound but not listening: connections are refused and no other test can take the port
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let result = restore_without_answer(url).await;
+        assert!(
+            matches!(result, Err(RestoreError::NoAnswer(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_batch_restore_dropped_connection_is_no_answer() {
+        let (url, mut requests) =
+            crate::test_http::spawn_recording_stub(vec![(crate::test_http::DROP_CONNECTION, "")])
+                .await;
+        let result = restore_without_answer(url).await;
+        assert!(
+            matches!(result, Err(RestoreError::NoAnswer(_))),
+            "{result:?}"
+        );
+        assert!(requests.recv().await.unwrap().line.starts_with("POST "));
+    }
+
+    #[test]
+    fn test_batch_restore_timeout_grows() {
+        let secs = std::time::Duration::from_secs;
+        let mib = 1024 * 1024;
+        assert_eq!(batch_restore_timeout(0, 0), secs(30));
+        assert_eq!(batch_restore_timeout(200, 0), secs(40));
+        assert_eq!(batch_restore_timeout(0, 50 * mib), secs(32));
+        assert_eq!(batch_restore_timeout(0, 1), secs(31));
+        assert_eq!(batch_restore_timeout(0, 25 * mib + 1), secs(32));
+    }
+
+    async fn browse_tree(
+        body: &'static str,
+        dir: &str,
+    ) -> (Result<Vec<String>>, crate::test_http::RecordedRequest) {
+        let (url, mut requests) =
+            crate::test_http::spawn_recording_stub(vec![("200 OK", body)]).await;
+        let client = SyncthingClient::new(url, "key".to_string());
+        let result = client.browse_tree_paths("my notes", dir).await;
+        (result, requests.recv().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_browse_tree_paths_flattens() {
+        let body = r#"[{"name":"a.md","type":"FILE_INFO_TYPE_FILE"},{"name":"sub","type":"FILE_INFO_TYPE_DIRECTORY","children":[{"name":"b.md","type":"FILE_INFO_TYPE_FILE"}]}]"#;
+        let (result, request) = browse_tree(body, "old").await;
+        let mut paths = result.unwrap();
+        paths.sort();
+        assert_eq!(paths, vec!["old/a.md", "old/sub/b.md"]);
+        assert!(!request.line.contains("levels"), "{}", request.line);
+
+        let (result, _) = browse_tree("[]", "old").await;
+        assert!(result.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_browse_and_file_encode_paths() {
+        let (_, request) = browse_tree("[]", "docs/My Notes #1?\u{e9}").await;
+        assert!(
+            request
+                .line
+                .contains("prefix=docs%2FMy%20Notes%20%231%3F%C3%A9%2F"),
+            "{}",
+            request.line
+        );
+
+        let (url, mut requests) =
+            crate::test_http::spawn_recording_stub(vec![("200 OK", r#"{"global":{}}"#)]).await;
+        let client = SyncthingClient::new(url, "key".to_string());
+        client
+            .file_present("my notes", "docs/My Notes #1?\u{e9}/a.md")
+            .await
+            .unwrap();
+        let line = requests.recv().await.unwrap().line;
+        assert!(
+            line.contains("file=docs%2FMy%20Notes%20%231%3F%C3%A9%2Fa.md"),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_present() {
+        for (status, body, expected) in [
+            ("404 Not Found", "no such object in the index\n", false),
+            ("200 OK", r#"{"global":{"deleted":true}}"#, false),
+            (
+                "200 OK",
+                r#"{"global":{"deleted":false},"local":null}"#,
+                true,
+            ),
+            (
+                "200 OK",
+                r#"{"global":{"deleted":true},"local":{"deleted":false}}"#,
+                true,
+            ),
+            (
+                "200 OK",
+                r#"{"global":null,"local":{"deleted":false}}"#,
+                true,
+            ),
+            (
+                "200 OK",
+                r#"{"global":{"deleted":true},"local":{"deleted":true}}"#,
+                false,
+            ),
+        ] {
+            let (url, _requests) = crate::test_http::spawn_stub(status, body).await;
+            let client = SyncthingClient::new(url, "key".to_string());
+            assert_eq!(
+                client.file_present("f", "a.md").await.unwrap(),
+                expected,
+                "{status} {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_file_present_error_names_status_and_body() {
+        let (url, _requests) =
+            crate::test_http::spawn_stub("500 Internal Server Error", "database is closed\n").await;
+        let client = SyncthingClient::new(url, "key".to_string());
+        let error = client.file_present("f", "a.md").await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("500"), "{text}");
+        assert!(text.contains("database is closed"), "{text}");
     }
 }

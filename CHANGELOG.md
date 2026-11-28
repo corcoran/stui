@@ -13,12 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Saved versions in the breadcrumbs**: Files with saved versions show ` ⏪N` after their name. Press `v` to show only versioned files, their directories and 👻 rows for files that exist only as saved versions
 - **Version list in the preview**: The preview lists a file's saved versions under its metadata. `]` steps down to the next older version and `[` up to the next newer one, wrapping at both ends, and the preview shows each version's diff to the current file
 - **Version diff**: With a saved version selected in the preview, the right pane shows a colored diff to the current file (to the newest version for a deleted file), with line numbers and the changed words highlighted. `d` switches to the version's contents
-- **Restore a version**: `R` in the preview restores the selected version after a `y`/`n` confirmation. Syncthing saves the current file as a new version first, so a restore can be undone
+- **Undelete from versions**: In the versions filter, `u` on a 👻 file restores its newest saved version at once. `u` on a 👻 folder asks first, then restores every file below it from its newest version. Restoring rows show 🔄 until Syncthing has the files. Syncthing saves versions only for changes that come from other devices, and never for empty folders
+- **Restore a version**: `u` in the preview restores the selected version after a `y`/`n` confirmation. Syncthing saves the current file as a new version first, so a restore can be undone
 - **Versioning in the status bar**: The folder list's status bar shows the selected folder's versioning, such as "Simple, keep 5"
 
 ### 🔄 Changed
 
-- The preview's top title names the view and the scroll keys; its bottom border lists the keys that apply to the file, such as `[/]: newer/older`, `d: diff`, `r: raw`, `R: restore`, `o: open` and `Shift+↑↓: next/prev file`
+- The preview's top title names the view and the scroll keys; its bottom border lists the keys that apply to the file, such as `[/]: newer/older`, `d: diff`, `r: raw`, `u: restore`, `o: open` and `Shift+↑↓: next/prev file`
 - The Syncthing log moved from `v` to `L`
 - The status bar's activity times read `5m ago` instead of `5 min ago`, and `Shared with 3 devices` reads `3 devices`
 

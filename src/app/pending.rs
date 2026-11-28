@@ -129,7 +129,7 @@ impl App {
     }
 
     /// Re-browse the open level of `folder` that lists `path`, if any
-    fn relist_level_of(&mut self, folder: &str, path: &str) {
+    pub(crate) fn relist_level_of(&mut self, folder: &str, path: &str) {
         if !self.level_open_for(folder, path) {
             return;
         }

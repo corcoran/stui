@@ -215,7 +215,8 @@ seed_all() {
 
 # seed_versions: saved versions on the laptop. Versions are made when a change from the NAS
 # replaces or removes a file there: index.md is edited twice (2 versions), ideas.md is deleted
-# (a file that exists only as saved versions). Needs the Projects versioning set above.
+# (a file that exists only as saved versions), and archive/ (two files) is deleted as a folder
+# that exists only as saved versions. Needs the Projects versioning set above.
 seed_versions() {
     local f="$NAS_DATA/Projects/website/index.md" n
     for n in 1 2; do
@@ -224,10 +225,17 @@ seed_versions() {
         api nas POST "/rest/db/scan?folder=projects" >/dev/null
         wait_for 120 "laptop has index.md edit $n" file_synced website/index.md
     done
+    mkdir -p "$NAS_DATA/Projects/archive"
+    echo "# Q1 report" > "$NAS_DATA/Projects/archive/report-q1.md"
+    echo "# Q2 report" > "$NAS_DATA/Projects/archive/report-q2.md"
+    api nas POST "/rest/db/scan?folder=projects" >/dev/null
+    wait_for 120 "laptop has archive/" file_synced archive/report-q1.md
+    wait_for 120 "laptop has archive/" file_synced archive/report-q2.md
+    rm -rf "$NAS_DATA/Projects/archive"
     rm -f "$NAS_DATA/Projects/notes/ideas.md"
     api nas POST "/rest/db/scan?folder=projects" >/dev/null
     wait_for 120 "laptop dropped ideas.md" \
-        bash -c "[ ! -e '$LAPTOP_DATA/Projects/notes/ideas.md' ]"
+        bash -c "[ ! -e '$LAPTOP_DATA/Projects/notes/ideas.md' ] && [ ! -e '$LAPTOP_DATA/Projects/archive' ]"
     wait_for 60 "laptop has 2 versions of index.md" versions_saved
 }
 
@@ -241,7 +249,8 @@ file_synced() {
 
 versions_saved() {
     api laptop GET "/rest/folder/versions?folder=projects" \
-        | jq -e '(.["website/index.md"] | length) == 2 and has("notes/ideas.md")' >/dev/null
+        | jq -e '(.["website/index.md"] | length) == 2 and has("notes/ideas.md")
+            and has("archive/report-q1.md") and has("archive/report-q2.md")' >/dev/null
 }
 
 # deploy_edit: a fresh NAS-side edit, so it tops the Projects update history

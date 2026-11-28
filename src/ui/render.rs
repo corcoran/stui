@@ -99,14 +99,24 @@ pub fn render(f: &mut Frame, app: &mut App) {
 
     // Determine if search should be visible
     let search_visible = app.model.ui.search_mode || !app.model.ui.search_query.is_empty();
-    let can_undelete = matches!(
+    let undelete = if matches!(
         &breadcrumb_selected_item,
         Some((
             _,
             _,
             Some(crate::logic::display::ItemDisplay::LocallyDeleted)
         ))
-    );
+    ) {
+        Some(legend::UndeleteHint::Undelete)
+    } else {
+        app.undelete_target().map(|target| {
+            if target.is_dir {
+                legend::UndeleteHint::RestoreFiles(target.paths.len())
+            } else {
+                legend::UndeleteHint::RestoreVersion
+            }
+        })
+    };
 
     let active_filter = if app.model.ui.versions_filter.is_some() {
         legend::ActiveFilter::Versions
@@ -125,7 +135,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         can_restore,
         status_height,
         search_visible,
-        can_undelete,
+        undelete,
         active_filter,
     );
 
@@ -291,7 +301,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
             can_restore,
             app.model.ui.search_mode,
             !app.model.ui.search_query.is_empty(),
-            can_undelete,
+            undelete,
             active_filter,
         );
     }
@@ -430,6 +440,17 @@ pub fn render(f: &mut Frame, app: &mut App) {
                 ..
             } => {
                 dialogs::render_restore_confirmation(f, name, saved, *deleted, *receive_only);
+            }
+            crate::model::ConfirmAction::UndeleteFolder {
+                target,
+                receive_only,
+            } => {
+                dialogs::render_undelete_confirmation(
+                    f,
+                    &target.label,
+                    target.paths.len(),
+                    *receive_only,
+                );
             }
         }
     }

@@ -307,6 +307,116 @@ pub fn unmapped_versions_message(container: &str) -> String {
     )
 }
 
+/// Paths in `map` under `dir/`, sorted. `dir` has no trailing slash.
+pub fn paths_below(map: &VersionMap, dir: &str) -> Vec<String> {
+    let prefix = format!("{dir}/");
+    let mut paths: Vec<String> = map
+        .keys()
+        .filter(|p| p.starts_with(&prefix))
+        .cloned()
+        .collect();
+    paths.sort();
+    paths
+}
+
+pub fn newest_time<'a>(map: &'a VersionMap, path: &str) -> Option<&'a str> {
+    map.get(path)?.first().map(|v| v.version_time.as_str())
+}
+
+pub fn files(n: usize) -> String {
+    if n == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{n} files")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UndeleteResult {
+    pub restored: Vec<String>,
+    pub skipped: Vec<String>,
+    pub failed: Vec<(String, String)>,
+    pub present: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum UndeleteOutcome {
+    Done(UndeleteResult),
+    /// Nothing was restored
+    Failed(String),
+    /// The batch was posted and Syncthing didn't answer, so any of its files may come back
+    NoAnswer(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Toast {
+    Success(String),
+    Warning(String),
+    Error(String),
+}
+
+pub fn restoring_version_message(name: &str, saved: &str) -> String {
+    format!("Restoring {name} from {saved}…")
+}
+
+pub fn restoring_files_message(n: usize, dir: &str) -> String {
+    format!("Restoring {} in {dir}…", files(n))
+}
+
+pub fn already_restoring_message(label: &str) -> String {
+    format!("{label} is already being restored")
+}
+
+/// `label` is the file name or the folder name with a trailing `/`; `row_path` is the row's
+/// path in the folder, without a trailing slash. Failed paths of a folder are shown relative
+/// to `row_path`.
+pub fn undelete_outcome_toast(
+    label: &str,
+    row_path: &str,
+    is_dir: bool,
+    outcome: &UndeleteOutcome,
+) -> Toast {
+    let result = match outcome {
+        UndeleteOutcome::Failed(reason) => {
+            return Toast::Error(format!("Failed to restore {label}: {reason}"));
+        }
+        UndeleteOutcome::NoAnswer(_) => {
+            return Toast::Warning(format!(
+                "No answer from Syncthing for {label}. It may still be restoring."
+            ));
+        }
+        UndeleteOutcome::Done(result) => result,
+    };
+    let restored = result.restored.len();
+    let first_failed = result.failed.iter().min_by(|a, b| a.0.cmp(&b.0));
+    match (restored, first_failed) {
+        (0, Some((_, reason))) => Toast::Error(format!("Failed to restore {label}: {reason}")),
+        (0, None) => Toast::Warning(if is_dir {
+            format!("Nothing to restore in {label}")
+        } else {
+            format!("Nothing to restore for {label}")
+        }),
+        (_, Some((path, reason))) => {
+            let shown = path
+                .strip_prefix(row_path)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(path);
+            Toast::Error(format!(
+                "Restored {restored} of {} files in {label}. {shown}: {reason}",
+                restored + result.failed.len()
+            ))
+        }
+        (_, None) if !is_dir => Toast::Success(format!("Restored {label}")),
+        (_, None) => {
+            let mut message = format!("Restored {} in {label}", files(restored));
+            if !result.skipped.is_empty() {
+                message.push_str(&format!(" ({} skipped)", result.skipped.len()));
+            }
+            Toast::Success(message)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,5 +803,155 @@ mod tests {
             size: 1,
         }];
         assert!(!has_version_at(&bad, "bad"));
+    }
+
+    // ========================================
+    // UNDELETE
+    // ========================================
+
+    fn two_versions() -> Vec<FileVersion> {
+        vec![ver("2026-11-26T09:12:00Z"), ver("2026-11-25T08:00:00Z")]
+    }
+
+    #[test]
+    fn test_paths_below_nested_and_sorted() {
+        let map = map_of(&["old/sub/b.md", "old2/c.md", "oldfile.md", "old/a.md"]);
+        assert_eq!(paths_below(&map, "old"), vec!["old/a.md", "old/sub/b.md"]);
+    }
+
+    #[test]
+    fn test_newest_time_first_entry() {
+        let mut map = VersionMap::new();
+        map.insert("a.md".to_string(), two_versions());
+        assert_eq!(newest_time(&map, "a.md"), Some("2026-11-26T09:12:00Z"));
+        assert_eq!(newest_time(&map, "b.md"), None);
+    }
+
+    #[test]
+    fn test_files_singular_plural() {
+        assert_eq!(files(1), "1 file");
+        assert_eq!(files(214), "214 files");
+    }
+
+    fn done(restored: &[&str], skipped: &[&str], failed: &[(&str, &str)]) -> UndeleteOutcome {
+        UndeleteOutcome::Done(UndeleteResult {
+            restored: restored.iter().map(|s| s.to_string()).collect(),
+            skipped: skipped.iter().map(|s| s.to_string()).collect(),
+            failed: failed
+                .iter()
+                .map(|(p, r)| (p.to_string(), r.to_string()))
+                .collect(),
+            present: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn test_undelete_toasts() {
+        let t = |label: &str, is_dir, o: &UndeleteOutcome| {
+            undelete_outcome_toast(label, label.trim_end_matches('/'), is_dir, o)
+        };
+        assert_eq!(
+            t("old/", true, &done(&["old/a.md", "old/b.md"], &[], &[])),
+            Toast::Success("Restored 2 files in old/".to_string())
+        );
+        assert_eq!(
+            t(
+                "old/",
+                true,
+                &done(&["old/a.md", "old/b.md"], &["old/c.md"], &[])
+            ),
+            Toast::Success("Restored 2 files in old/ (1 skipped)".to_string())
+        );
+        assert_eq!(
+            t(
+                "old/",
+                true,
+                &done(&["old/a.md"], &[], &[("old/sub/x.md", "denied")])
+            ),
+            Toast::Error("Restored 1 of 2 files in old/. sub/x.md: denied".to_string())
+        );
+        assert_eq!(
+            t("old/", true, &done(&[], &[], &[("old/x.md", "denied")])),
+            Toast::Error("Failed to restore old/: denied".to_string())
+        );
+        assert_eq!(
+            t("old/", true, &done(&[], &[], &[])),
+            Toast::Warning("Nothing to restore in old/".to_string())
+        );
+        assert_eq!(
+            t("notes.md", false, &done(&["notes.md"], &[], &[])),
+            Toast::Success("Restored notes.md".to_string())
+        );
+        assert_eq!(
+            t("notes.md", false, &done(&[], &[], &[])),
+            Toast::Warning("Nothing to restore for notes.md".to_string())
+        );
+        assert_eq!(
+            t(
+                "notes.md",
+                false,
+                &UndeleteOutcome::Failed("folder is paused".to_string())
+            ),
+            Toast::Error("Failed to restore notes.md: folder is paused".to_string())
+        );
+        assert_eq!(
+            t(
+                "old/",
+                true,
+                &UndeleteOutcome::Failed("folder is paused".to_string())
+            ),
+            Toast::Error("Failed to restore old/: folder is paused".to_string())
+        );
+        let no_answer = || UndeleteOutcome::NoAnswer("operation timed out".to_string());
+        assert_eq!(
+            t("old/", true, &no_answer()),
+            Toast::Warning(
+                "No answer from Syncthing for old/. It may still be restoring.".to_string()
+            )
+        );
+        assert_eq!(
+            t("notes.md", false, &no_answer()),
+            Toast::Warning(
+                "No answer from Syncthing for notes.md. It may still be restoring.".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_undelete_toast_failed_path_relative_to_nested_row() {
+        assert_eq!(
+            undelete_outcome_toast(
+                "old/",
+                "docs/old",
+                true,
+                &done(&["docs/old/a.md"], &[], &[("docs/old/sub/x.md", "denied")])
+            ),
+            Toast::Error("Restored 1 of 2 files in old/. sub/x.md: denied".to_string())
+        );
+        assert_eq!(
+            undelete_outcome_toast(
+                "old/",
+                "old/old",
+                true,
+                &done(&["old/old/a.md"], &[], &[("old/old/x.md", "denied")])
+            ),
+            Toast::Error("Restored 1 of 2 files in old/. x.md: denied".to_string())
+        );
+    }
+
+    #[test]
+    fn test_press_messages() {
+        assert_eq!(
+            restoring_version_message("notes.md", "Nov 26 09:12"),
+            "Restoring notes.md from Nov 26 09:12…"
+        );
+        assert_eq!(
+            restoring_files_message(1, "old/"),
+            "Restoring 1 file in old/…"
+        );
+        assert_eq!(
+            already_restoring_message("old/"),
+            "old/ is already being restored"
+        );
     }
 }

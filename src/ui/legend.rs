@@ -29,6 +29,29 @@ fn entry_spans(key: &'static str, label: &'static str, active: bool) -> [Span<'s
     ]
 }
 
+/// What `u` does for the selected row
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndeleteHint {
+    /// A file deleted locally in a Receive Only folder
+    Undelete,
+    /// A deleted file row in the versions filter
+    RestoreVersion,
+    /// A deleted folder row in the versions filter, with the files it would restore
+    RestoreFiles(usize),
+}
+
+impl UndeleteHint {
+    fn label(self) -> String {
+        match self {
+            UndeleteHint::Undelete => "Undelete".to_string(),
+            UndeleteHint::RestoreVersion => "Restore version".to_string(),
+            UndeleteHint::RestoreFiles(n) => {
+                format!("Restore {}", crate::logic::versions::files(n))
+            }
+        }
+    }
+}
+
 /// Build hotkey spans (extracted for testability)
 fn build_hotkey_spans(
     vim_mode: bool,
@@ -36,7 +59,7 @@ fn build_hotkey_spans(
     can_restore: bool,
     search_mode: bool,
     has_search_query: bool,
-    can_undelete: bool,
+    undelete: Option<UndeleteHint>,
     active_filter: ActiveFilter,
 ) -> Vec<Span<'static>> {
     let mut hotkey_spans = vec![];
@@ -127,10 +150,10 @@ fn build_hotkey_spans(
             ));
         }
 
-        if can_undelete {
+        if let Some(hint) = undelete {
             hotkey_spans.extend(vec![
                 Span::styled("u", Style::default().fg(Color::Yellow)),
-                Span::raw(":Undelete  "),
+                Span::raw(format!(":{}  ", hint.label())),
             ]);
         }
 
@@ -191,7 +214,7 @@ pub fn build_legend_paragraph(
     can_restore: bool,
     search_mode: bool,
     has_search_query: bool,
-    can_undelete: bool,
+    undelete: Option<UndeleteHint>,
     active_filter: ActiveFilter,
 ) -> Paragraph<'static> {
     let hotkey_spans = build_hotkey_spans(
@@ -200,7 +223,7 @@ pub fn build_legend_paragraph(
         can_restore,
         search_mode,
         has_search_query,
-        can_undelete,
+        undelete,
         active_filter,
     );
     let hotkey_line = Line::from(hotkey_spans);
@@ -221,7 +244,7 @@ pub fn render_legend(
     can_restore: bool,
     search_mode: bool,
     has_search_query: bool,
-    can_undelete: bool,
+    undelete: Option<UndeleteHint>,
     active_filter: ActiveFilter,
 ) {
     let legend = build_legend_paragraph(
@@ -230,7 +253,7 @@ pub fn render_legend(
         can_restore,
         search_mode,
         has_search_query,
-        can_undelete,
+        undelete,
         active_filter,
     );
     f.render_widget(legend, area);
@@ -245,7 +268,7 @@ pub fn calculate_legend_height(
     can_restore: bool,
     search_mode: bool,
     has_search_query: bool,
-    can_undelete: bool,
+    undelete: Option<UndeleteHint>,
     active_filter: ActiveFilter,
 ) -> u16 {
     // Build paragraph WITHOUT block borders for accurate line counting
@@ -256,7 +279,7 @@ pub fn calculate_legend_height(
         can_restore,
         search_mode,
         has_search_query,
-        can_undelete,
+        undelete,
         active_filter,
     );
     let hotkey_line = Line::from(hotkey_spans);
@@ -288,7 +311,7 @@ mod tests {
                 false,
                 false,
                 false,
-                false,
+                None,
                 ActiveFilter::None,
             )
             .iter()
@@ -315,20 +338,42 @@ mod tests {
 
     #[test]
     fn test_legend_shows_undelete_only_for_locally_deleted_selection() {
-        let text = |focus_level, can_undelete| {
+        let text = |focus_level, undelete| {
             spans_to_text(&build_hotkey_spans(
                 true,
                 focus_level,
                 false,
                 false,
                 false,
-                can_undelete,
+                undelete,
                 ActiveFilter::None,
             ))
         };
-        assert!(text(1, true).contains("u:Undelete"));
-        assert!(!text(1, false).contains("u:Undelete"));
-        assert!(!text(0, true).contains("u:Undelete"));
+        assert!(text(1, Some(UndeleteHint::Undelete)).contains("u:Undelete"));
+        assert!(
+            !text(1, None)
+                .split_whitespace()
+                .any(|w| w.starts_with("u:"))
+        );
+        assert!(!text(0, Some(UndeleteHint::Undelete)).contains("u:Undelete"));
+    }
+
+    #[test]
+    fn test_legend_names_how_u_restores_a_deleted_row() {
+        let text = |hint| {
+            spans_to_text(&build_hotkey_spans(
+                true,
+                1,
+                false,
+                false,
+                false,
+                Some(hint),
+                ActiveFilter::Versions,
+            ))
+        };
+        assert!(text(UndeleteHint::RestoreVersion).contains("u:Restore version  "));
+        assert!(text(UndeleteHint::RestoreFiles(214)).contains("u:Restore 214 files  "));
+        assert!(text(UndeleteHint::RestoreFiles(1)).contains("u:Restore 1 file  "));
     }
 
     // ========================================
@@ -342,7 +387,7 @@ mod tests {
             false,
             search_mode,
             has_search_query,
-            false,
+            None,
             ActiveFilter::None,
         ))
     }
@@ -380,7 +425,7 @@ mod tests {
             false, // can_restore
             false, // search_mode
             false, // has_search_query
-            false, // can_undelete
+            None,  // undelete
             ActiveFilter::None,
         );
 
@@ -401,7 +446,7 @@ mod tests {
             false, // can_restore
             false, // search_mode
             false, // has_search_query
-            false, // can_undelete
+            None,  // undelete
             ActiveFilter::None,
         );
 
@@ -428,7 +473,7 @@ mod tests {
             false, // can_restore
             false, // search_mode
             false, // has_search_query
-            false, // can_undelete
+            None,  // undelete
             ActiveFilter::None,
         );
 
@@ -447,7 +492,7 @@ mod tests {
             false, // can_restore
             false, // search_mode
             false, // has_search_query
-            false, // can_undelete
+            None,  // undelete
             ActiveFilter::None,
         );
 
@@ -465,12 +510,12 @@ mod tests {
 
         // Folder view (focus_level == 0)
         let folder_spans =
-            build_hotkey_spans(false, 0, false, false, false, false, ActiveFilter::None);
+            build_hotkey_spans(false, 0, false, false, false, None, ActiveFilter::None);
         let folder_text = spans_to_text(&folder_spans);
 
         // Breadcrumb view (focus_level > 0)
         let breadcrumb_spans =
-            build_hotkey_spans(false, 1, false, false, false, false, ActiveFilter::None);
+            build_hotkey_spans(false, 1, false, false, false, None, ActiveFilter::None);
         let breadcrumb_text = spans_to_text(&breadcrumb_spans);
 
         // Verify they're different
@@ -493,7 +538,7 @@ mod tests {
     // ========================================
 
     fn chip_styles(active: ActiveFilter) -> Vec<(String, Option<Color>, Option<Color>)> {
-        build_hotkey_spans(true, 1, false, false, false, false, active)
+        build_hotkey_spans(true, 1, false, false, false, None, active)
             .into_iter()
             .filter(|s| {
                 matches!(
@@ -546,7 +591,7 @@ mod tests {
 
     #[test]
     fn test_no_chip_without_active_filter() {
-        let spans = build_hotkey_spans(true, 1, false, false, false, false, ActiveFilter::None);
+        let spans = build_hotkey_spans(true, 1, false, false, false, None, ActiveFilter::None);
         assert!(spans.iter().all(|s| s.style.bg.is_none()));
     }
 
@@ -554,7 +599,7 @@ mod tests {
     fn test_chip_keeps_legend_text() {
         let text = |active| {
             spans_to_text(&build_hotkey_spans(
-                true, 1, false, false, false, false, active,
+                true, 1, false, false, false, None, active,
             ))
         };
         assert_eq!(text(ActiveFilter::Versions), text(ActiveFilter::None));

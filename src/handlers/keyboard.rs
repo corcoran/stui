@@ -471,6 +471,15 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                     action @ ConfirmAction::RestoreVersion { .. } => {
                         app.start_restore(&action);
                     }
+                    ConfirmAction::UndeleteFolder { target, .. } => {
+                        app.start_undelete(&target);
+                        app.model
+                            .ui
+                            .show_success(crate::logic::versions::restoring_files_message(
+                                target.paths.len(),
+                                &target.label,
+                            ));
+                    }
                     ConfirmAction::Rescan { .. } => {
                         // Handled above (needs y/f/n instead of just y/n)
                         unreachable!("Rescan should be handled earlier")
@@ -1169,8 +1178,12 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 app.model.ui.vim_command_state = model::VimCommandState::None;
                 return Ok(());
             }
-            KeyCode::Char('R') => {
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 app.model.ui.vim_command_state = model::VimCommandState::None;
+                let undeleting = app
+                    .model
+                    .pending
+                    .undeleting_at_or_below(&popup_state.folder_id, &popup_state.file_path);
                 let target = popup_state.versions.as_ref().map(|v| {
                     (
                         popup_state.folder_id.clone(),
@@ -1180,7 +1193,7 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                         v.trash_can && v.has_current,
                     )
                 });
-                if app.model.ui.restore_in_flight.is_some() {
+                if app.model.ui.restore_in_flight.is_some() || undeleting {
                     app.model
                         .ui
                         .show_info(crate::logic::versions::restore_running_message());
@@ -1345,7 +1358,34 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
             if app.model.navigation.focus_level > 0
                 && !key.modifiers.contains(KeyModifiers::CONTROL) =>
         {
-            if warn_on_deleted_row(app) {
+            if let Some(target) = app.undelete_target() {
+                if app.restore_running_at_or_below(&target.folder_id, &target.path) {
+                    app.model
+                        .ui
+                        .show_info(crate::logic::versions::already_restoring_message(
+                            &target.label,
+                        ));
+                } else if target.is_dir {
+                    let receive_only = app
+                        .model
+                        .syncthing
+                        .folders
+                        .iter()
+                        .any(|f| f.id == target.folder_id && f.folder_type == "receiveonly");
+                    app.model.ui.confirm_action = Some(ConfirmAction::UndeleteFolder {
+                        target,
+                        receive_only,
+                    });
+                } else {
+                    app.start_undelete(&target);
+                    let saved = target.saved.as_deref().unwrap_or_default();
+                    app.model
+                        .ui
+                        .show_success(crate::logic::versions::restoring_version_message(
+                            &target.label,
+                            saved,
+                        ));
+                }
                 return Ok(());
             }
             let selection = app.model.current_level().and_then(|level| {

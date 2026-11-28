@@ -47,7 +47,7 @@ pub fn item_display(input: &ItemInput) -> Option<ItemDisplay> {
         Some(PendingKind::Ignored { exists, .. }) => {
             return Some(ItemDisplay::Ignored { exists: *exists });
         }
-        Some(PendingKind::Restoring | PendingKind::Reverting) => {
+        Some(PendingKind::Restoring | PendingKind::Reverting | PendingKind::Undeleting) => {
             return Some(ItemDisplay::State(SyncState::Syncing));
         }
         Some(PendingKind::Removed) => return None,
@@ -74,10 +74,14 @@ pub fn level_item_display(
     item: &BrowseItem,
     pending: &PendingChanges,
 ) -> Option<ItemDisplay> {
-    if level.deleted_rows.contains(&item.name) {
-        return Some(ItemDisplay::VersionsOnly);
-    }
     let path = breadcrumb_item_path(level.prefix.as_deref(), &item.name);
+    if level.deleted_rows.contains(&item.name) {
+        return Some(if pending.undeleting_at_or_below(&level.folder_id, &path) {
+            ItemDisplay::State(SyncState::Syncing)
+        } else {
+            ItemDisplay::VersionsOnly
+        });
+    }
     item_display(&ItemInput {
         base: level.file_sync_states.get(&item.name).copied(),
         item,
@@ -421,5 +425,65 @@ mod tests {
         );
         assert_eq!(display, Some(ItemDisplay::VersionsOnly));
         assert_eq!(sort_state(display), SyncState::Unknown);
+    }
+
+    #[test]
+    fn test_deleted_row_shows_syncing_while_undeleting() {
+        let model = SyncthingModel::new();
+        let level = BreadcrumbLevel {
+            folder_id: "f".to_string(),
+            folder_label: "f".to_string(),
+            folder_path: "/data/f".to_string(),
+            prefix: None,
+            items: vec![],
+            filtered_items: Some(vec![browse_item("gone.txt"), browse_item("old")]),
+            selected_index: Some(0),
+            file_sync_states: HashMap::new(),
+            direct_states: HashMap::new(),
+            ignored_exists: HashMap::new(),
+            translated_base_path: "/data/f".to_string(),
+            deleted_rows: HashSet::from(["gone.txt".to_string(), "old".to_string()]),
+        };
+        let show = |name: &str, pending: &PendingChanges| {
+            level_item_display(&model, &level, &browse_item(name), pending)
+        };
+        let now = std::time::Instant::now();
+
+        let none = PendingChanges::default();
+        assert_eq!(show("gone.txt", &none), Some(ItemDisplay::VersionsOnly));
+        assert_eq!(show("old", &none), Some(ItemDisplay::VersionsOnly));
+
+        let mut pending = PendingChanges::default();
+        pending.record("f", "gone.txt", PendingKind::Undeleting, now);
+        pending.record("f", "old/a.md", PendingKind::Undeleting, now);
+        assert_eq!(
+            show("gone.txt", &pending),
+            Some(ItemDisplay::State(SyncState::Syncing))
+        );
+        assert_eq!(
+            show("old", &pending),
+            Some(ItemDisplay::State(SyncState::Syncing))
+        );
+
+        let mut other = PendingChanges::default();
+        other.record("f", "old2/a.md", PendingKind::Undeleting, now);
+        other.record("g", "gone.txt", PendingKind::Undeleting, now);
+        assert_eq!(show("old", &other), Some(ItemDisplay::VersionsOnly));
+        assert_eq!(show("gone.txt", &other), Some(ItemDisplay::VersionsOnly));
+    }
+
+    #[test]
+    fn test_item_display_undeleting_is_syncing() {
+        let item = browse_item("a");
+        let display = item_display(&ItemInput {
+            base: Some(SyncState::RemoteOnly),
+            item: &item,
+            prefix: None,
+            syncing: None,
+            index: None,
+            ignored_exists: None,
+            pending: Some(&PendingKind::Undeleting),
+        });
+        assert_eq!(display, Some(ItemDisplay::State(SyncState::Syncing)));
     }
 }

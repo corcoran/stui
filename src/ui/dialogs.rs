@@ -1082,19 +1082,17 @@ pub fn render_restore_confirmation(
     use ratatui::widgets::Clear;
 
     let mut text = vec![Line::from(if deleted {
-        format!("Restore the deleted {name} from the version saved {saved}?")
+        format!("Restore {name} from {saved}?")
     } else {
-        format!("Restore {name} to the version saved {saved}?")
+        format!("Restore {name} to the version from {saved}?")
     })];
     text.push(Line::from(""));
     if !deleted {
-        text.push(Line::from(
-            "The current file is saved as a new version first, so you can undo this.",
-        ));
+        text.push(Line::from("The current file is kept as a version."));
     }
     if receive_only {
         text.push(Line::from(
-            "In a Receive Only folder this is a local change that other devices won't receive.",
+            "Receive Only: other devices won't get this file.",
         ));
     }
     text.push(Line::from(""));
@@ -1112,6 +1110,43 @@ pub fn render_restore_confirmation(
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Yellow))
                 .title("Restore version"),
+        )
+        .style(Style::default().fg(Color::White).bg(Color::Black))
+        .wrap(ratatui::widgets::Wrap { trim: false });
+
+    f.render_widget(Clear, dialog_area);
+    f.render_widget(paragraph, dialog_area);
+}
+
+/// Render the confirmation for restoring every deleted file below a folder row
+pub fn render_undelete_confirmation(f: &mut Frame, dir: &str, count: usize, receive_only: bool) {
+    use ratatui::widgets::Clear;
+
+    let mut text = vec![Line::from(format!(
+        "Restore {} in {dir} from their newest versions?",
+        crate::logic::versions::files(count)
+    ))];
+    if receive_only {
+        text.push(Line::from(""));
+        text.push(Line::from(
+            "Receive Only: other devices won't get these files.",
+        ));
+    }
+    text.push(Line::from(""));
+    text.push(Line::from("y: restore \u{b7} n/Esc: cancel"));
+
+    let area = f.area();
+    let width = 88.min(area.width);
+    let inner = width.saturating_sub(2).max(1) as usize;
+    let rows: usize = text.iter().map(|l| l.width().div_ceil(inner).max(1)).sum();
+    let dialog_area = centered_rect(area, width, (rows as u16 + 2).min(area.height));
+
+    let paragraph = Paragraph::new(text)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title("Restore folder"),
         )
         .style(Style::default().fg(Color::White).bg(Color::Black))
         .wrap(ratatui::widgets::Wrap { trim: false });
@@ -1230,7 +1265,7 @@ fn preview_actions(state: &FileInfoPopupState, vim_mode: bool, restoring: bool) 
             .as_ref()
             .is_some_and(|v| v.selected.is_some())
     {
-        actions.push("R: restore".to_string());
+        actions.push("u: restore".to_string());
     }
     if state
         .versions
@@ -2198,8 +2233,8 @@ mod tests {
     #[test]
     fn test_restore_hint_hidden_while_a_restore_runs() {
         let state = with_versions(2, Some(0), false);
-        assert!(preview_actions(&state, false, false).contains(&"R: restore".to_string()));
-        assert!(!preview_actions(&state, false, true).contains(&"R: restore".to_string()));
+        assert!(preview_actions(&state, false, false).contains(&"u: restore".to_string()));
+        assert!(!preview_actions(&state, false, true).contains(&"u: restore".to_string()));
     }
 
     #[test]
@@ -2304,7 +2339,7 @@ mod tests {
         let title = format!("{prefix}Diff to current (↑↓/j/k, ^d/^u, ^f/^b, gg/G, PgUp/PgDn)");
         assert!(text.contains(&title), "{text}");
         assert!(
-            rows[rows.len() - 3].contains("d: contents · R: restore"),
+            rows[rows.len() - 3].contains("d: contents · u: restore"),
             "{text}"
         );
         assert!(text.contains("-old line"), "{text}");
@@ -2323,7 +2358,7 @@ mod tests {
         let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
         assert!(text.contains("Preview (Markdown | "), "{text}");
         assert!(!text.contains("Preview (Markdown, "), "{text}");
-        assert!(bottom(&mut state).contains("d: diff · r: raw · R: restore"));
+        assert!(bottom(&mut state).contains("d: diff · r: raw · u: restore"));
 
         let mut state = diffed("a.md", some_rows(), false);
         state.file_content = Ok("# Title".to_string());
@@ -2331,7 +2366,7 @@ mod tests {
         assert!(bottom(&mut state).contains("d: diff · r: rendered"));
 
         let mut state = diffed("a.txt", some_rows(), false);
-        assert!(bottom(&mut state).contains("d: diff · R: restore"));
+        assert!(bottom(&mut state).contains("d: diff · u: restore"));
     }
 
     #[test]
@@ -2443,7 +2478,7 @@ mod tests {
             .collect();
         assert!(text.contains("Version 1 of 2 · saved"), "{text}");
         assert!(text.contains("Metadata Only"));
-        assert!(text.contains("[/]: newer/older · R: restore"), "{text}");
+        assert!(text.contains("[/]: newer/older · u: restore"), "{text}");
     }
 
     // ========================================
@@ -2501,7 +2536,7 @@ mod tests {
             strs(&[
                 "[/]: newer/older",
                 "d: contents",
-                "R: restore",
+                "u: restore",
                 "Shift+↑↓: next/prev file"
             ])
         );
@@ -2516,7 +2551,7 @@ mod tests {
                 "[/]: newer/older",
                 "d: diff",
                 "r: raw",
-                "R: restore",
+                "u: restore",
                 "Shift+↑↓: next/prev file"
             ])
         );
@@ -2530,7 +2565,7 @@ mod tests {
         versions.has_current = false;
         assert_eq!(
             preview_actions(&state, false, false),
-            strs(&["R: restore", "Shift+↑↓: next/prev file"])
+            strs(&["u: restore", "Shift+↑↓: next/prev file"])
         );
     }
 
@@ -2723,25 +2758,54 @@ mod tests {
     fn test_restore_confirmation_text() {
         let plain = restore_text(false, false);
         assert!(plain.contains("Restore version"));
-        assert!(plain.contains("Restore notes.md to the version saved Nov 27 14:30?"));
-        assert!(
-            plain.contains(
-                "The current file is saved as a new version first, so you can undo this."
-            )
-        );
+        assert!(plain.contains("Restore notes.md to the version from Nov 27 14:30?"));
+        assert!(plain.contains("The current file is kept as a version."));
         assert!(!plain.contains("Receive Only"));
         assert!(plain.contains("y: restore \u{b7} n/Esc: cancel"));
 
         let deleted = restore_text(true, false);
-        assert!(
-            deleted.contains("Restore the deleted notes.md from the version saved Nov 27 14:30?")
-        );
-        assert!(!deleted.contains("saved as a new version first"));
+        assert!(deleted.contains("Restore notes.md from Nov 27 14:30?"));
+        assert!(!deleted.contains("kept as a version"));
 
         let receive_only = restore_text(false, true);
-        assert!(receive_only.contains(
-            "In a Receive Only folder this is a local change that other devices won't receive."
-        ));
+        assert!(receive_only.contains("Receive Only: other devices won't get this file."));
         assert!(receive_only.contains("y: restore"));
+    }
+
+    // ========================================
+    // UNDELETE CONFIRMATION
+    // ========================================
+
+    fn undelete_text(count: usize, receive_only: bool) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal
+            .draw(|f| render_undelete_confirmation(f, "old/", count, receive_only))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn test_undelete_confirmation_text() {
+        let plain = undelete_text(2, false);
+        assert!(plain.contains("Restore folder"));
+        assert!(plain.contains("Restore 2 files in old/ from their newest versions?"));
+        assert!(!plain.contains("Receive Only"));
+        assert!(plain.contains("y: restore \u{b7} n/Esc: cancel"));
+
+        let one = undelete_text(1, false);
+        assert!(one.contains("Restore 1 file in old/ from their newest versions?"));
+
+        let receive_only = undelete_text(2, true);
+        assert!(receive_only.contains("Receive Only: other devices won't get these files."));
     }
 }

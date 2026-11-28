@@ -103,6 +103,15 @@ pub fn observe(change: &PendingChange, obs: &Observation, now: Instant) -> Verdi
         }
         (PendingKind::Restoring, O::ItemFinished { failed: true, .. }) => Verdict::Contradicted,
         (PendingKind::Restoring, O::FolderPaused) => Verdict::Contradicted,
+        (PendingKind::Undeleting, O::Listed { present: true, .. }) => Verdict::Confirmed,
+        (
+            PendingKind::Undeleting,
+            O::FileInfo {
+                state: SyncState::Synced | SyncState::LocalOnly,
+                ..
+            },
+        ) => Verdict::Confirmed,
+        (PendingKind::Undeleting, O::FolderPaused) => Verdict::Contradicted,
         (PendingKind::Reverting, O::ItemFinished { failed: false, .. }) => Verdict::Confirmed,
         (PendingKind::Reverting, O::FileInfo { state, .. }) if *state == SyncState::Synced => {
             Verdict::Confirmed
@@ -287,6 +296,71 @@ mod tests {
                 requested_at: r
             }),
             Verdict::Confirmed
+        );
+    }
+
+    fn file_info(kind: PendingKind, state: SyncState) -> Verdict {
+        verdict(kind, |r| Observation::FileInfo {
+            state,
+            requested_at: r,
+        })
+    }
+
+    #[test]
+    fn test_undeleting_confirmed_by_listing() {
+        assert_eq!(
+            verdict(PendingKind::Undeleting, |r| Observation::Listed {
+                present: true,
+                requested_at: r
+            }),
+            Verdict::Confirmed
+        );
+        assert_eq!(
+            verdict(PendingKind::Undeleting, |r| Observation::Listed {
+                present: false,
+                requested_at: r
+            }),
+            Verdict::Keep
+        );
+    }
+
+    #[test]
+    fn test_undeleting_confirmed_by_local_only_file_info() {
+        assert_eq!(
+            file_info(PendingKind::Undeleting, SyncState::LocalOnly),
+            Verdict::Confirmed
+        );
+    }
+
+    #[test]
+    fn test_undeleting_confirmed_by_synced_file_info() {
+        assert_eq!(
+            file_info(PendingKind::Undeleting, SyncState::Synced),
+            Verdict::Confirmed
+        );
+    }
+
+    #[test]
+    fn test_undeleting_kept_by_remote_only_file_info() {
+        assert_eq!(
+            file_info(PendingKind::Undeleting, SyncState::RemoteOnly),
+            Verdict::Keep
+        );
+    }
+
+    #[test]
+    fn test_undeleting_contradicted_by_pause() {
+        assert_eq!(
+            judge(PendingKind::Undeleting, Observation::FolderPaused),
+            Verdict::Contradicted
+        );
+    }
+
+    #[test]
+    fn test_undeleting_contradicted_by_action_failed() {
+        assert_eq!(
+            judge(PendingKind::Undeleting, Observation::ActionFailed),
+            Verdict::Contradicted
         );
     }
 

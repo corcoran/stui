@@ -1100,6 +1100,28 @@ pub fn handle_api_response(app: &mut App, response: ApiResponse) {
             }
         }
 
+        ApiResponse::Undeleted {
+            folder_id,
+            path,
+            is_dir,
+            outcome,
+        } => {
+            use crate::logic::versions::{Toast, undelete_outcome_toast};
+
+            app.finish_undelete(&folder_id, &path, &outcome);
+            let name = path.rsplit('/').next().unwrap_or(&path);
+            let label = if is_dir {
+                format!("{name}/")
+            } else {
+                name.to_string()
+            };
+            match undelete_outcome_toast(&label, &path, is_dir, &outcome) {
+                Toast::Success(message) => app.model.ui.show_success(message),
+                Toast::Warning(message) => app.model.ui.show_warning(message),
+                Toast::Error(message) => app.model.ui.show_error(message),
+            }
+        }
+
         ApiResponse::VersionRestored {
             folder_id,
             path,
