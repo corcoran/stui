@@ -388,9 +388,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_v_opens_in_folder_view() {
+    async fn test_l_opens_in_folder_view() {
         let (mut app, mut rx) = setup();
-        press(&mut app, KeyCode::Char('v')).await;
+        press(&mut app, KeyCode::Char('L')).await;
         assert!(app.model.ui.system_log.is_some());
         assert!(sent(&mut rx).is_some());
     }
@@ -400,25 +400,25 @@ mod tests {
         let (mut app, _rx) = setup();
         app.model.ui.vim_mode = true;
         press(&mut app, KeyCode::Char('g')).await;
-        press(&mut app, KeyCode::Char('v')).await;
+        press(&mut app, KeyCode::Char('L')).await;
         app.apply_system_log(1, Ok(lines(0..3))).unwrap();
         press(&mut app, KeyCode::Char('g')).await;
         assert_eq!(log(&mut app).selected, Some(2));
     }
 
     #[tokio::test]
-    async fn test_v_does_nothing_in_breadcrumbs() {
+    async fn test_l_does_nothing_in_breadcrumbs() {
         let (mut app, _rx) = setup();
         crate::test_support::view_folder_root(&mut app, "f", vec![]);
-        press(&mut app, KeyCode::Char('v')).await;
+        press(&mut app, KeyCode::Char('L')).await;
         assert!(app.model.ui.system_log.is_none());
     }
 
     #[tokio::test]
-    async fn test_v_on_1x_warns() {
+    async fn test_l_on_1x_warns() {
         let (mut app, _rx) = setup();
         app.model.syncthing.version = Some("v1.30.0".to_string());
-        press(&mut app, KeyCode::Char('v')).await;
+        press(&mut app, KeyCode::Char('L')).await;
         assert!(app.model.ui.system_log.is_none());
         let toast = app.model.ui.toast.as_ref().unwrap();
         assert_eq!(toast.kind, crate::model::ui::ToastKind::Warning);
@@ -426,12 +426,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_v_cycles_filter() {
+    async fn test_l_cycles_filter() {
         let (mut app, _rx) = opened(lines(0..3));
         for filter in [LogFilter::Warnings, LogFilter::Errors, LogFilter::All] {
-            press(&mut app, KeyCode::Char('v')).await;
+            press(&mut app, KeyCode::Char('L')).await;
             assert_eq!(log(&mut app).filter, filter);
         }
+    }
+
+    #[tokio::test]
+    async fn test_v_no_longer_opens_the_log() {
+        let (mut app, mut rx) = setup();
+        press(&mut app, KeyCode::Char('v')).await;
+        assert!(app.model.ui.system_log.is_none());
+        assert!(sent(&mut rx).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_v_no_longer_cycles_the_filter() {
+        let (mut app, _rx) = opened(lines(0..3));
+        press(&mut app, KeyCode::Char('v')).await;
+        assert_eq!(log(&mut app).filter, LogFilter::All);
     }
 
     #[tokio::test]
@@ -442,10 +457,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_v_does_nothing_in_detail() {
+    async fn test_l_does_nothing_in_detail() {
         let (mut app, _rx) = opened(lines(0..3));
         press(&mut app, KeyCode::Enter).await;
-        press(&mut app, KeyCode::Char('v')).await;
+        press(&mut app, KeyCode::Char('L')).await;
         assert_eq!(log(&mut app).filter, LogFilter::All);
         assert!(log(&mut app).detail.is_some());
     }
@@ -584,7 +599,7 @@ mod tests {
     async fn test_keys_on_empty_list_do_not_panic() {
         let (mut app, _rx) = opened(lines(0..3));
         app.model.ui.vim_mode = true;
-        press(&mut app, KeyCode::Char('v')).await;
+        press(&mut app, KeyCode::Char('L')).await;
         assert_eq!(log(&mut app).selected, None);
         for code in [
             KeyCode::Up,

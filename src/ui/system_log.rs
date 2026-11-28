@@ -122,7 +122,7 @@ fn list_title(state: &SystemLogState, shown: usize) -> String {
         LogFilter::Warnings => format!("warnings+ ({} of {})", shown, total),
         LogFilter::Errors => format!("errors ({} of {})", shown, total),
     };
-    format!("Syncthing log · {} · v: level", filter)
+    format!("Syncthing log · {} · L: level", filter)
 }
 
 fn level_style(level: LogLevel) -> Style {
@@ -341,9 +341,9 @@ mod tests {
     fn test_title_counts() {
         let mut s = three();
         for title in [
-            "Syncthing log · all (3) · v: level",
-            "Syncthing log · warnings+ (1 of 3) · v: level",
-            "Syncthing log · errors (0 of 3) · v: level",
+            "Syncthing log · all (3) · L: level",
+            "Syncthing log · warnings+ (1 of 3) · L: level",
+            "Syncthing log · errors (0 of 3) · L: level",
         ] {
             assert!(row_of(&draw(&mut s), title).is_some(), "{title}");
             cycle_filter(&mut s);
@@ -389,7 +389,7 @@ mod tests {
     fn test_list_keys_on_bottom_border() {
         let buffer = draw(&mut three());
         assert_eq!(row_of(&buffer, "Enter: details · Esc: close"), Some(BOTTOM));
-        assert!(row_of(&buffer, "v: level").unwrap() < BOTTOM);
+        assert!(row_of(&buffer, "L: level").unwrap() < BOTTOM);
     }
 
     #[test]

@@ -126,7 +126,7 @@ fn handle_system_log_key(app: &mut App, key: KeyEvent) {
         }
         (None, None) => match key.code {
             KeyCode::Esc => app.close_system_log(),
-            KeyCode::Char('v') => system_log::cycle_filter(state),
+            KeyCode::Char('L') => system_log::cycle_filter(state),
             KeyCode::Enter => {
                 state.detail = state.selected.and_then(|i| state.lines.get(i)).map(|line| {
                     crate::model::types::LogDetail {
@@ -1317,7 +1317,7 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 app.open_folder_history_modal(&folder_id, &label).await;
             }
         }
-        KeyCode::Char('v') if app.model.navigation.focus_level == 0 => {
+        KeyCode::Char('L') if app.model.navigation.focus_level == 0 => {
             app.model.ui.vim_command_state = model::VimCommandState::None;
             if let Err(message) = app.open_system_log() {
                 app.model.ui.show_warning(message);
