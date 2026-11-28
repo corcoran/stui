@@ -19,6 +19,8 @@ pub fn modal_open(model: &crate::model::Model) -> bool {
         || ui.file_info_popup.is_some()
         || ui.folder_history_modal.is_some()
         || ui.system_log.is_some()
+        || ui.versioning_menu.is_some()
+        || ui.versioning_form.is_some()
 }
 
 /// Cycle to the next display mode: Off → TimestampOnly → TimestampAndSize → Off
@@ -443,6 +445,41 @@ mod tests {
             menu,
             text: String::new(),
             show_empty_hint: false,
+        });
+        assert!(modal_open(&model));
+    }
+
+    fn versioning_menu() -> crate::model::types::VersioningMenuState {
+        crate::model::types::VersioningMenuState {
+            folder_id: "a".to_string(),
+            folder_label: "A".to_string(),
+            folder_paused: false,
+            current: crate::api::Versioning::default(),
+            location: crate::logic::versioning::VersionsLocation {
+                container: String::new(),
+                host: None,
+            },
+            rows: vec![],
+            selected_index: 0,
+        }
+    }
+
+    #[test]
+    fn test_modal_open_with_versioning_menu() {
+        let mut model = Model::new(false);
+        model.ui.versioning_menu = Some(versioning_menu());
+        assert!(modal_open(&model));
+    }
+
+    #[test]
+    fn test_modal_open_with_versioning_form() {
+        let mut model = Model::new(false);
+        model.ui.versioning_form = Some(crate::model::types::VersioningFormState {
+            menu: versioning_menu(),
+            kind: crate::logic::versioning::VersioningKind::Simple,
+            fields: vec![],
+            focused: 0,
+            invalid: None,
         });
         assert!(modal_open(&model));
     }

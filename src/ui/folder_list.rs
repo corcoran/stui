@@ -247,6 +247,7 @@ mod tests {
             folder_type: "sendreceive".to_string(),
             devices: vec![],
             group: None,
+            versioning: Default::default(),
         }
     }
 

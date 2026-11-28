@@ -402,6 +402,7 @@ mod tests {
             folder_type: "sendreceive".to_string(),
             devices: vec![],
             group: None,
+            versioning: Default::default(),
         };
 
         let state = calculate_folder_card_state(&folder, None);
@@ -418,6 +419,7 @@ mod tests {
             folder_type: "sendreceive".to_string(),
             devices: vec![],
             group: None,
+            versioning: Default::default(),
         };
 
         let state = calculate_folder_card_state(&folder, None);
@@ -434,6 +436,7 @@ mod tests {
             folder_type: "sendreceive".to_string(),
             devices: vec![],
             group: None,
+            versioning: Default::default(),
         };
 
         let status = FolderStatus {
@@ -482,6 +485,7 @@ mod tests {
             folder_type: "sendreceive".to_string(),
             devices: vec![],
             group: None,
+            versioning: Default::default(),
         };
 
         let mut status = FolderStatus {
@@ -548,6 +552,7 @@ mod tests {
             folder_type: "sendreceive".to_string(),
             devices: vec![],
             group: None,
+            versioning: Default::default(),
         };
 
         // Test syncing with remote needed files
@@ -627,6 +632,7 @@ mod tests {
             folder_type: "sendreceive".to_string(),
             devices: vec![],
             group: None,
+            versioning: Default::default(),
         };
 
         let status = FolderStatus {

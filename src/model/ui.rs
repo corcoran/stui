@@ -8,7 +8,7 @@ use std::time::Instant;
 use super::types::{
     ConfirmAction, FileInfoPopupState, FolderGroupMenuState, FolderHistoryModal,
     FolderTypeSelectionState, GroupNameInputState, OutOfSyncFilterState, PatternSelectionState,
-    SystemLogState, VimCommandState,
+    SystemLogState, VersioningFormState, VersioningMenuState, VimCommandState,
 };
 use crate::{DisplayMode, SortMode};
 
@@ -73,6 +73,12 @@ pub struct UiModel {
 
     /// Folder group menu (`e` in the folder view)
     pub folder_group_menu: Option<FolderGroupMenuState>,
+
+    /// Versioning type menu (`v` in the folder view)
+    pub versioning_menu: Option<VersioningMenuState>,
+
+    /// Versioning form opened from the versioning menu
+    pub versioning_form: Option<VersioningFormState>,
 
     /// New group name input opened from the folder group menu
     pub group_name_input: Option<GroupNameInputState>,
@@ -156,6 +162,8 @@ impl UiModel {
             folder_type_selection: None,
             folder_group_menu: None,
             group_name_input: None,
+            versioning_menu: None,
+            versioning_form: None,
             file_info_popup: None,
             show_setup_help: false,
             config_path: String::new(),
@@ -185,6 +193,8 @@ impl UiModel {
             || self.folder_type_selection.is_some()
             || self.folder_group_menu.is_some()
             || self.group_name_input.is_some()
+            || self.versioning_menu.is_some()
+            || self.versioning_form.is_some()
             || self.file_info_popup.is_some()
             || self.show_setup_help
             || self.search_mode
@@ -197,6 +207,8 @@ impl UiModel {
         self.folder_type_selection = None;
         self.folder_group_menu = None;
         self.group_name_input = None;
+        self.versioning_menu = None;
+        self.versioning_form = None;
         self.file_info_popup = None;
         self.show_setup_help = false;
         self.search_mode = false;

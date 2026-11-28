@@ -249,7 +249,7 @@ fn build_activity_status(
 
     let left = if let (Some(event), Some(timestamp)) = (event, timestamp) {
         format!(
-            "{} Last activity: {} • {}",
+            "{} Activity: {} • {}",
             clock_icon,
             event,
             format_time_since(timestamp)
@@ -258,33 +258,34 @@ fn build_activity_status(
         format!("{} No recent activity", clock_icon)
     };
 
-    // Show folder-specific device count if a folder is selected
+    // Folder selected: versioning and its device count; otherwise the global count
     let right = if let Some(selected_idx) = folders_state_selected {
         if let Some(folder) = folders.get(selected_idx) {
-            let device_count = folder.devices.len();
-            if device_count == 0 {
-                format!("{} Not shared", devices_icon)
-            } else if device_count == 1 {
-                format!("{} Shared with 1 device", devices_icon)
-            } else {
-                format!("{} Shared with {} devices", devices_icon, device_count)
-            }
+            let devices = match folder.devices.len() {
+                0 => "Not shared".to_string(),
+                1 => "1 device".to_string(),
+                n => format!("{} devices", n),
+            };
+            format!(
+                "{} {} · {} {}",
+                icon_renderer.render_versioning(),
+                crate::logic::versioning::summary(&folder.versioning),
+                devices_icon,
+                devices
+            )
         } else {
             format!("{} ...", devices_icon)
+        }
+    } else if let Some(count) = connected_device_count {
+        if count == 0 {
+            format!("{} 0 devices", devices_icon)
+        } else if count == 1 {
+            format!("{} 1 device connected", devices_icon)
+        } else {
+            format!("{} {} devices connected", devices_icon, count)
         }
     } else {
-        // No folder selected - show global count
-        if let Some(count) = connected_device_count {
-            if count == 0 {
-                format!("{} 0 devices", devices_icon)
-            } else if count == 1 {
-                format!("{} 1 device connected", devices_icon)
-            } else {
-                format!("{} {} devices connected", devices_icon, count)
-            }
-        } else {
-            format!("{} ...", devices_icon)
-        }
+        format!("{} ...", devices_icon)
     };
 
     StatusContent { left, right }
@@ -1191,5 +1192,104 @@ mod tests {
         assert!(!status.contains("Synced"));
         assert!(!status.contains("Out of Sync"));
         assert!(status.contains("Selected: test.txt"));
+    }
+
+    // ========================================
+    // ACTIVITY STATUS
+    // ========================================
+
+    fn activity_folder(devices: usize, versioning: crate::api::Versioning) -> Folder {
+        Folder {
+            id: "notes".to_string(),
+            label: Some("notes".to_string()),
+            path: "/data/notes".to_string(),
+            paused: false,
+            folder_type: "sendreceive".to_string(),
+            devices: (0..devices)
+                .map(|i| crate::api::FolderDevice {
+                    device_id: format!("DEV{}", i),
+                })
+                .collect(),
+            group: None,
+            versioning,
+        }
+    }
+
+    fn simple_keep_5() -> crate::api::Versioning {
+        crate::api::Versioning {
+            versioning_type: "simple".to_string(),
+            params: [("keep".to_string(), "5".to_string())]
+                .into_iter()
+                .collect(),
+            fs_path: String::new(),
+        }
+    }
+
+    fn emoji_icons() -> IconRenderer {
+        IconRenderer::new(
+            crate::ui::icons::IconMode::Emoji,
+            crate::ui::icons::IconTheme::default(),
+        )
+    }
+
+    #[test]
+    fn test_activity_status_shows_versioning_and_devices() {
+        let icons = emoji_icons();
+        let folder = activity_folder(3, simple_keep_5());
+        let mut activity = HashMap::new();
+        activity.insert(
+            "notes".to_string(),
+            (
+                "SYNCED file 'notes.md'".to_string(),
+                std::time::SystemTime::now() - std::time::Duration::from_secs(300),
+            ),
+        );
+        let content = build_activity_status(
+            &icons,
+            &[folder],
+            Some(0),
+            &activity,
+            &HashMap::new(),
+            Some(2),
+        );
+        assert_eq!(content.left, "🕐 Activity: SYNCED file 'notes.md' • 5m ago");
+        assert_eq!(content.right, "⏪ Simple, keep 5 · 📡 3 devices");
+    }
+
+    #[test]
+    fn test_activity_status_one_device_and_unshared() {
+        let icons = emoji_icons();
+        let one = build_activity_status(
+            &icons,
+            &[activity_folder(1, crate::api::Versioning::default())],
+            Some(0),
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(one.right, "⏪ No versioning · 📡 1 device");
+        let none = build_activity_status(
+            &icons,
+            &[activity_folder(0, crate::api::Versioning::default())],
+            Some(0),
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(none.right, "⏪ No versioning · 📡 Not shared");
+    }
+
+    #[test]
+    fn test_activity_status_without_selection_is_unchanged() {
+        let content = build_activity_status(
+            &emoji_icons(),
+            &[],
+            None,
+            &HashMap::new(),
+            &HashMap::new(),
+            Some(2),
+        );
+        assert_eq!(content.left, "🕐 No recent activity");
+        assert_eq!(content.right, "📡 2 devices connected");
     }
 }

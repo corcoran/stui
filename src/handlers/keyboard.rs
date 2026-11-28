@@ -49,6 +49,35 @@ async fn apply_folder_group(
     }
 }
 
+/// Save `versioning` for the menu's folder and report the outcome. True when Syncthing took it.
+async fn apply_versioning(
+    app: &mut App,
+    menu: &crate::model::types::VersioningMenuState,
+    versioning: crate::api::Versioning,
+) -> bool {
+    match app
+        .save_versioning(&menu.folder_id, versioning.clone())
+        .await
+    {
+        Ok(()) => {
+            let message = crate::logic::versioning::saved_toast(
+                &menu.folder_label,
+                &versioning,
+                &menu.location,
+                menu.folder_paused,
+            );
+            app.model.ui.show_success(message);
+            true
+        }
+        Err(e) => {
+            app.model
+                .ui
+                .show_error(format!("Failed to set versioning: {:#}", e));
+            false
+        }
+    }
+}
+
 /// Handle keyboard input
 ///
 /// Processes all keyboard events and dispatches to appropriate actions.
@@ -747,6 +776,116 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
         }
     }
 
+    // Handle versioning form (before the menu it was opened from)
+    if let Some(form) = &mut app.model.ui.versioning_form {
+        let count = form.fields.len();
+        match key.code {
+            KeyCode::Tab | KeyCode::Down => form.focused = (form.focused + 1) % count.max(1),
+            KeyCode::BackTab | KeyCode::Up => {
+                form.focused = (form.focused + count.max(1) - 1) % count.max(1)
+            }
+            KeyCode::Backspace => {
+                if let Some(field) = form.fields.get_mut(form.focused) {
+                    field.text.pop();
+                }
+            }
+            KeyCode::Char(c)
+                if c.is_ascii_digit() && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                if let Some(field) = form.fields.get_mut(form.focused) {
+                    field.text.push(c);
+                }
+                form.invalid = None;
+            }
+            KeyCode::Esc => {
+                let menu = form.menu.clone();
+                app.model.ui.versioning_form = None;
+                app.model.ui.versioning_menu = Some(menu);
+            }
+            KeyCode::Enter => {
+                match crate::logic::versioning::build_params(
+                    &form.kind,
+                    &form.fields,
+                    &form.menu.current,
+                ) {
+                    Err(i) => {
+                        form.invalid = Some(i);
+                        form.focused = i;
+                    }
+                    Ok(params) => {
+                        let menu = form.menu.clone();
+                        let versioning = crate::api::Versioning {
+                            versioning_type: form.kind.type_str().to_string(),
+                            params,
+                            fs_path: menu.current.fs_path.clone(),
+                        };
+                        if apply_versioning(app, &menu, versioning).await {
+                            app.model.ui.versioning_form = None;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
+    // Handle versioning type menu
+    if let Some(menu) = &mut app.model.ui.versioning_menu {
+        use crate::logic::versioning::VersioningKind;
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                menu.selected_index = menu.selected_index.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if menu.selected_index + 1 < menu.rows.len() {
+                    menu.selected_index += 1;
+                }
+            }
+            KeyCode::Esc => app.model.ui.versioning_menu = None,
+            KeyCode::Enter => {
+                let menu = menu.clone();
+                let current = VersioningKind::from_type(&menu.current.versioning_type);
+                match menu.rows.get(menu.selected_index).cloned() {
+                    Some(VersioningKind::Off) => {
+                        if current == VersioningKind::Off {
+                            app.model.ui.versioning_menu = None;
+                        } else {
+                            let off = crate::api::Versioning {
+                                fs_path: menu.current.fs_path.clone(),
+                                ..Default::default()
+                            };
+                            if apply_versioning(app, &menu, off).await {
+                                app.model.ui.versioning_menu = None;
+                            }
+                        }
+                    }
+                    Some(VersioningKind::External) => {
+                        app.model.ui.versioning_menu = None;
+                        app.model
+                            .ui
+                            .show_info("Change External versioning in the web UI");
+                    }
+                    Some(kind) => {
+                        app.model.ui.versioning_menu = None;
+                        let fields = crate::logic::versioning::form_fields(&kind, &menu.current);
+                        app.model.ui.versioning_form =
+                            Some(crate::model::types::VersioningFormState {
+                                menu,
+                                kind,
+                                fields,
+                                focused: 0,
+                                invalid: None,
+                            });
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
     // Handle new group name input (before the menu it was opened from)
     if let Some(input) = &mut app.model.ui.group_name_input {
         match key.code {
@@ -1268,6 +1407,9 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                         selected_index,
                     });
             }
+        }
+        KeyCode::Char('v') if app.model.navigation.focus_level == 0 => {
+            app.model.ui.versioning_menu = app.versioning_menu_for_selected();
         }
         KeyCode::Char('e') if app.model.navigation.focus_level == 0 => {
             if let Some(folder) = app.model.selected_folder() {

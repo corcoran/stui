@@ -357,6 +357,12 @@ pub fn render(f: &mut Frame, app: &mut App) {
     if let Some(input) = &app.model.ui.group_name_input {
         dialogs::render_group_name_input(f, input);
     }
+    if let Some(menu) = &app.model.ui.versioning_menu {
+        super::versioning::render_versioning_menu(f, menu);
+    }
+    if let Some(form) = &app.model.ui.versioning_form {
+        super::versioning::render_versioning_form(f, form);
+    }
 
     // Render file info popup if active
     if let Some(state) = &mut app.model.ui.file_info_popup {

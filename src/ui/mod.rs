@@ -27,6 +27,7 @@ pub mod status_bar;
 pub mod system_bar;
 pub mod system_log;
 pub mod toast;
+pub mod versioning;
 
 // Re-export main render function for convenience
 pub use render::render;

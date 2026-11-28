@@ -1150,6 +1150,7 @@ mod tests {
             folder_type: "sendreceive".to_string(),
             devices: vec![],
             group: None,
+            versioning: Default::default(),
         };
         let card = crate::logic::folder_card::calculate_folder_card_state(&folder, Some(&loaded));
         assert!(

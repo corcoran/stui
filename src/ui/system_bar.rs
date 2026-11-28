@@ -197,6 +197,7 @@ mod tests {
             my_id: "MLCMR7B".to_string(),
             uptime: 1500,
             start_time: String::new(),
+            tilde: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(120, 3)).unwrap();
         terminal

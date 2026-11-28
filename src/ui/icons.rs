@@ -304,6 +304,14 @@ impl IconRenderer {
             IconMode::NerdFont => "\u{F6FF}", // network-wired icon
         }
     }
+
+    /// Render versioning icon for the folder status line
+    pub fn render_versioning(&self) -> &'static str {
+        match self.mode {
+            IconMode::Emoji => "⏪",
+            IconMode::NerdFont => "\u{F1DA}", // history icon
+        }
+    }
 }
 
 #[cfg(test)]
@@ -382,5 +390,15 @@ mod tests {
             .map(|s| s.content.as_ref())
             .collect();
         assert!(text.contains('\u{F1F8}'), "{:?}", text);
+    }
+
+    #[test]
+    fn test_versioning_icon() {
+        use unicode_width::UnicodeWidthStr;
+        let emoji = IconRenderer::new(IconMode::Emoji, IconTheme::default());
+        assert_eq!(emoji.render_versioning(), "⏪");
+        assert_eq!(emoji.render_versioning().width(), 2);
+        let nerd = IconRenderer::new(IconMode::NerdFont, IconTheme::default());
+        assert_eq!(nerd.render_versioning(), "\u{F1DA}");
     }
 }

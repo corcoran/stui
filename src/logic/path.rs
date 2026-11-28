@@ -45,9 +45,38 @@ pub fn translate_path(
     container_path
 }
 
+pub fn map_to_host(container_path: &str, path_map: &HashMap<String, String>) -> Option<String> {
+    path_map
+        .iter()
+        .filter_map(|(container_prefix, host_prefix)| {
+            let prefix = container_prefix.trim_end_matches('/');
+            let rest = container_path.strip_prefix(prefix)?;
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return None;
+            }
+            Some((
+                prefix.len(),
+                format!("{}{}", host_prefix.trim_end_matches('/'), rest),
+            ))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, host)| host)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_map_to_host_respects_component_boundaries() {
+        let map = HashMap::from([("/data".to_string(), "/h".to_string())]);
+        assert_eq!(map_to_host("/data", &map).as_deref(), Some("/h"));
+        assert_eq!(map_to_host("/data/x", &map).as_deref(), Some("/h/x"));
+        assert_eq!(map_to_host("/database/x", &map), None);
+        assert_eq!(map_to_host("/other", &map), None);
+        let slashed = HashMap::from([("/data/".to_string(), "/h/".to_string())]);
+        assert_eq!(map_to_host("/data/x", &slashed).as_deref(), Some("/h/x"));
+    }
 
     #[test]
     fn test_translate_path_with_mapping() {

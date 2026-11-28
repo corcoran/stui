@@ -669,6 +669,7 @@ mod tests {
             folder_type: "sendreceive".into(),
             devices: vec![],
             group: None,
+            versioning: Default::default(),
         };
         let read = App::read_file_content_static(&HashMap::new(), &folder, "big.tar").await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -700,6 +701,7 @@ mod tests {
             folder_type: "sendreceive".into(),
             devices: vec![],
             group: None,
+            versioning: Default::default(),
         };
         let read = App::read_file_content_static(&HashMap::new(), &folder, name).await;
         let _ = std::fs::remove_dir_all(&dir);

@@ -95,6 +95,18 @@ impl Model {
         self.reorder_folders(folders);
     }
 
+    /// Replace one folder's versioning
+    pub fn set_folder_versioning(&mut self, folder_id: &str, versioning: crate::api::Versioning) {
+        if let Some(folder) = self
+            .syncthing
+            .folders
+            .iter_mut()
+            .find(|f| f.id == folder_id)
+        {
+            folder.versioning = versioning;
+        }
+    }
+
     fn reorder_folders(&mut self, folders: Vec<crate::api::Folder>) {
         let selected_id = self.selected_folder().map(|f| f.id.clone());
         let had_selection = self.navigation.folders_state_selection.is_some();
@@ -311,6 +323,21 @@ mod tests {
 
         model.dismiss_toast();
         assert!(model.ui.toast.is_none());
+    }
+
+    #[test]
+    fn test_set_folder_versioning_updates_only_that_folder() {
+        let mut model = Model::new(false);
+        model.syncthing.folders = vec![gf("docs", None), gf("media", None)];
+
+        let versioning = crate::api::Versioning {
+            versioning_type: "trashcan".to_string(),
+            ..Default::default()
+        };
+        model.set_folder_versioning("media", versioning.clone());
+
+        assert_eq!(model.syncthing.folders[0].versioning.versioning_type, "");
+        assert_eq!(model.syncthing.folders[1].versioning, versioning);
     }
 
     #[test]

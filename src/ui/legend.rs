@@ -47,6 +47,8 @@ fn build_hotkey_spans(
             Span::raw(":Updates  "),
             Span::styled("L", Style::default().fg(Color::Yellow)),
             Span::raw(":Log  "),
+            Span::styled("v", Style::default().fg(Color::Yellow)),
+            Span::raw(":Versioning  "),
             Span::styled("c", Style::default().fg(Color::Yellow)),
             Span::raw(":Change Type  "),
             Span::styled("e", Style::default().fg(Color::Yellow)),
@@ -249,8 +251,9 @@ mod tests {
                 .map(|s| s.content.as_ref())
                 .collect::<String>()
         };
-        assert!(text(0).contains("u:Updates  L:Log  "));
+        assert!(text(0).contains("u:Updates  L:Log  v:Versioning  "));
         assert!(!text(1).contains("L:Log"));
+        assert!(!text(1).contains("v:Versioning"));
     }
 
     /// Helper function to convert spans to plain text for assertions

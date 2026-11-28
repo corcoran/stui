@@ -45,6 +45,29 @@ pub struct FolderGroupMenuState {
     pub selected_index: usize,
 }
 
+/// Versioning type menu opened with `v` in the folder view
+#[derive(Debug, Clone)]
+pub struct VersioningMenuState {
+    pub folder_id: String,
+    pub folder_label: String,
+    pub folder_paused: bool,
+    pub current: crate::api::Versioning,
+    pub location: crate::logic::versioning::VersionsLocation,
+    pub rows: Vec<crate::logic::versioning::VersioningKind>,
+    pub selected_index: usize,
+}
+
+/// Number form for the chosen versioning kind; `menu` is restored on Esc
+#[derive(Debug, Clone)]
+pub struct VersioningFormState {
+    pub menu: VersioningMenuState,
+    pub kind: crate::logic::versioning::VersioningKind,
+    pub fields: Vec<crate::logic::versioning::FormField>,
+    pub focused: usize,
+    /// Field that failed validation on the last Enter
+    pub invalid: Option<usize>,
+}
+
 /// Name input for a new group; `menu` is restored on Esc
 #[derive(Debug, Clone)]
 pub struct GroupNameInputState {
@@ -215,7 +238,7 @@ pub struct FolderHistoryModal {
     pub all_files_sorted: Option<Vec<(String, std::time::SystemTime, u64)>>,
 }
 
-/// Log viewer (`v` in the folder view)
+/// Log viewer (`L` in the folder view)
 #[derive(Debug, Clone)]
 pub struct SystemLogState {
     /// Identifies this opening, so replies to an earlier one can be told apart

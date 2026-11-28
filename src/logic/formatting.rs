@@ -164,7 +164,7 @@ pub fn format_datetime(rfc3339: &str) -> String {
 /// * `timestamp` - SystemTime of the event
 ///
 /// # Returns
-/// Formatted string like "5 sec ago", "2 min ago", "3 hr ago", "Yesterday", or "5 days ago"
+/// Formatted string like "5s ago", "2m ago", "3h ago" or "5d ago"
 ///
 /// # Examples
 /// ```no_run
@@ -173,7 +173,7 @@ pub fn format_datetime(rfc3339: &str) -> String {
 ///
 /// let now = SystemTime::now();
 /// let thirty_secs_ago = now - Duration::from_secs(30);
-/// assert_eq!(format_time_since(thirty_secs_ago), "30 sec ago");
+/// assert_eq!(format_time_since(thirty_secs_ago), "30s ago");
 /// ```
 pub fn format_time_since(timestamp: std::time::SystemTime) -> String {
     let elapsed = timestamp
@@ -183,15 +183,13 @@ pub fn format_time_since(timestamp: std::time::SystemTime) -> String {
     let secs = elapsed.as_secs();
 
     if secs < 60 {
-        format!("{} sec ago", secs)
+        format!("{}s ago", secs)
     } else if secs < 3600 {
-        format!("{} min ago", secs / 60)
+        format!("{}m ago", secs / 60)
     } else if secs < 86400 {
-        format!("{} hr ago", secs / 3600)
-    } else if secs < 172800 {
-        "Yesterday".to_string()
+        format!("{}h ago", secs / 3600)
     } else {
-        format!("{} days ago", secs / 86400)
+        format!("{}d ago", secs / 86400)
     }
 }
 
@@ -319,24 +317,13 @@ mod tests {
     // ========================================
 
     #[test]
-    fn test_format_time_since_seconds() {
-        let timestamp = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
-        let formatted = format_time_since(timestamp);
-        assert!(formatted.contains("sec ago"));
-    }
-
-    #[test]
-    fn test_format_time_since_minutes() {
-        let timestamp = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
-        let formatted = format_time_since(timestamp);
-        assert!(formatted.contains("min ago"));
-    }
-
-    #[test]
-    fn test_format_time_since_hours() {
-        let timestamp = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-        let formatted = format_time_since(timestamp);
-        assert!(formatted.contains("hr ago"));
+    fn test_format_time_since_is_short() {
+        let ago = |s| std::time::SystemTime::now() - std::time::Duration::from_secs(s);
+        assert_eq!(format_time_since(ago(30)), "30s ago");
+        assert_eq!(format_time_since(ago(120)), "2m ago");
+        assert_eq!(format_time_since(ago(7200)), "2h ago");
+        assert_eq!(format_time_since(ago(100_000)), "1d ago");
+        assert_eq!(format_time_since(ago(3 * 86_400 + 5)), "3d ago");
     }
 
     // ========================================

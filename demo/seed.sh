@@ -198,6 +198,7 @@ seed_all() {
     api laptop PATCH /rest/config/folders/photos '{"group":"Personal"}' >/dev/null
     api laptop PATCH /rest/config/folders/vault '{"group":"Personal"}' >/dev/null
     api laptop PATCH /rest/config/folders/projects '{"group":"Work"}' >/dev/null
+    api laptop PATCH /rest/config/folders/projects '{"versioning":{"type":"simple","params":{"keep":"5","cleanoutDays":"0"}}}' >/dev/null
 
     # limitBandwidthInLan is required: docker bridge peers count as LAN and are unthrottled otherwise.
     # Media trickles in slowly so syncing and remote-only states last through recording.

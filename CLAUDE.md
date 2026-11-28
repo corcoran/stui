@@ -419,7 +419,8 @@ Display visual indicators for file/folder states following `<file|dir><status>` 
   - Loads files in batches of 100 as you scroll
   - Auto-loads when within 10 items of bottom
   - Press `Enter` on a file to jump directly to that file's location in breadcrumbs
-- `v` (folder view): **Syncthing log** (2.x only; 1.x gets a warning toast). In the popup `v` cycles All → Warnings and errors → Errors, `Enter` shows the line in full, `Esc` goes back. Other keys do nothing there, `q` included
+- `v` (folder view): **Versioning** menu (Off, Trash can, Simple, Staggered; External only when the folder already uses it, and selecting it toasts to change it in the web UI). Off saves at once; the others open a form of that type's limits (Trash can: days; Simple: versions kept, days; Staggered: max age in days; 0 = never/forever). Tab/Shift+Tab or ↑/↓ move, digits and Backspace edit, Enter saves, Esc goes back. The form shows the version store's host path read-only (`path_map`; "not mapped to this machine" without an entry). Saving GETs `/rest/config/folders/<id>` and PUTs the whole folder with only `versioning` replaced; no version gate. Code in `logic::versioning`, `app::versioning`, `ui::versioning`
+- `L` (folder view): **Syncthing log** (2.x only; 1.x gets a warning toast). In the popup `L` cycles All → Warnings and errors → Errors, `Enter` shows the line in full, `Esc` goes back. Other keys do nothing there, `q` included
 - Vim keybindings (optional): `hjkl`, `gg`, `G`, `Ctrl-d/u`, `Ctrl-f/b`
 
 ### Search Feature
@@ -437,9 +438,10 @@ Display visual indicators for file/folder states following `<file|dir><status>` 
 - Title shows counts (total, synced, syncing, paused), shortened by width
 
 **Status Bar (context-aware):**
-- **Folder view (focus_level == 0)**: Activity feed + device count
-  - Shows last sync activity with timestamp ("SYNCED file 'example.txt' • 5 sec ago")
-  - Shows connected device count ("3 devices connected")
+- **Folder view (focus_level == 0)**: Activity feed + versioning of the selected folder + device count
+  - Shows last sync activity with a short age ("SYNCED file 'example.txt' • 5m ago"; `s/m/h/d`)
+  - Shows the folder's versioning ("Simple, keep 5", "No versioning")
+  - Shows connected device count ("3 devices")
 - **Breadcrumb view (focus_level > 0)**: Folder/file details + sort mode + filter status
 
 **Key UI features:**
@@ -459,7 +461,7 @@ CLI flags: `--debug`, `--vim`, `--config <path>`
 
 ```
 /rest/system/config                           # Get folders and devices
-/rest/config/folders/<id>                     # PATCH to modify folder config (e.g., pause/resume, folder type)
+/rest/config/folders/<id>                     # PATCH to modify folder config (e.g., pause/resume, folder type); GET + PUT the whole folder for versioning (PATCH merges versioning.params)
 /rest/db/status?folder=<id>                   # Folder sync status (with sequence numbers)
 /rest/db/browse?folder=<id>[&prefix=subdir/]  # Browse contents
 /rest/db/file?folder=<id>&file=<path>         # Get file sync details

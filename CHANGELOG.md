@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### ✨ New Features
+
+- **Versioning settings**: Press `v` in the folder list to set a folder's versioning to Off, Trash can, Simple or Staggered, with that type's limits. The form shows where the versions are stored on this machine
+- **Versioning in the status bar**: The folder list's status bar shows the selected folder's versioning, such as "Simple, keep 5"
+
+### 🔄 Changed
+
+- The Syncthing log moved from `v` to `L`
+- The status bar's activity times read `5m ago` instead of `5 min ago`, and `Shared with 3 devices` reads `3 devices`
+
 ---
 
 ## [0.15.0] - 2026-11-25

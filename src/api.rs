@@ -3,6 +3,7 @@ use crate::utils;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 
 fn log_debug(msg: &str) {
     use std::io::Write;
@@ -35,6 +36,20 @@ pub struct Folder {
     /// Syncthing 2.1+ folder group; `None` when Syncthing doesn't send the field
     #[serde(default)]
     pub group: Option<String>,
+    #[serde(default)]
+    pub versioning: Versioning,
+}
+
+/// Folder versioning as Syncthing sends it; `versioning_type` is `""` when off.
+/// `cleanupIntervalS` and `fsType` are not modeled.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct Versioning {
+    #[serde(rename = "type", default)]
+    pub versioning_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub params: BTreeMap<String, String>,
+    #[serde(rename = "fsPath", default)]
+    pub fs_path: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -177,11 +192,11 @@ pub struct DeviceAvailability {
     pub from_temporary: bool,
 }
 
-/// Helper function to deserialize null as empty vector
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+/// Helper function to deserialize null as the default value (empty vector, empty map)
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
-    T: Deserialize<'de>,
+    T: Default + Deserialize<'de>,
 {
     let opt = Option::deserialize(deserializer)?;
     Ok(opt.unwrap_or_default())
@@ -262,6 +277,8 @@ pub struct SystemStatus {
     pub uptime: u64,
     #[allow(dead_code)]
     pub start_time: String,
+    #[serde(default)]
+    pub tilde: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -992,6 +1009,58 @@ impl SyncthingClient {
 
         Ok(())
     }
+
+    /// Set a folder's versioning by GETting the folder as raw JSON and PUTting it back with only
+    /// `versioning` replaced. PATCH would merge `versioning.params` (stale keys stay) and, on
+    /// Syncthing 1.29.6 to 2.1.1, reset the folder's other settings; PUT decodes onto a default
+    /// folder, so every field must be sent back.
+    pub async fn set_folder_versioning(
+        &self,
+        folder_id: &str,
+        versioning_type: &str,
+        params: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/rest/config/folders/{}",
+            self.base_url,
+            urlencoding::encode(folder_id)
+        );
+        let response = self
+            .client
+            .get(&url)
+            .header("X-API-Key", &self.api_key)
+            .timeout(FOLDER_CONFIG_PATCH_TIMEOUT)
+            .send()
+            .await
+            .context("Failed to read folder config")?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            anyhow::bail!("{} - {}", status, text);
+        }
+        let folder: serde_json::Value = response
+            .json()
+            .await
+            .context("Failed to parse folder config")?;
+        let folder = crate::logic::versioning::with_versioning(folder, versioning_type, params)?;
+
+        let response = self
+            .client
+            .put(&url)
+            .header("X-API-Key", &self.api_key)
+            .header("Content-Type", "application/json")
+            .json(&folder)
+            .timeout(FOLDER_CONFIG_PATCH_TIMEOUT)
+            .send()
+            .await
+            .context("Failed to update folder config")?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            anyhow::bail!("{} - {}", status, text);
+        }
+        Ok(())
+    }
 }
 
 impl FileDetails {
@@ -1515,5 +1584,121 @@ mod tests {
     async fn test_get_system_log_rejects_http_errors() {
         let (lines, _) = system_log("403 Forbidden", r#"{"messages":[]}"#, None).await;
         assert!(lines.is_err());
+    }
+
+    #[test]
+    fn test_folder_reads_versioning() {
+        let folder: Folder = serde_json::from_str(
+            r#"{"id":"a","path":"/a","paused":false,
+            "type":"sendreceive","versioning":{"type":"simple","params":{"keep":"5"},
+            "cleanupIntervalS":3600,"fsPath":"/v","fsType":"basic"}}"#,
+        )
+        .unwrap();
+        assert_eq!(folder.versioning.versioning_type, "simple");
+        assert_eq!(folder.versioning.params["keep"], "5");
+        assert_eq!(folder.versioning.fs_path, "/v");
+    }
+
+    #[test]
+    fn test_folder_without_versioning_is_off() {
+        let folder: Folder =
+            serde_json::from_str(r#"{"id":"a","path":"/a","paused":false,"type":"sendreceive"}"#)
+                .unwrap();
+        assert_eq!(folder.versioning, Versioning::default());
+    }
+
+    #[test]
+    fn test_folder_versioning_null_params_is_empty() {
+        let folder: Folder = serde_json::from_str(
+            r#"{"id":"a","path":"/a","paused":false,"type":"sendreceive",
+            "versioning":{"type":"simple","params":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(folder.versioning.versioning_type, "simple");
+        assert!(folder.versioning.params.is_empty());
+    }
+
+    #[test]
+    fn test_system_status_reads_tilde() {
+        let status: SystemStatus =
+            serde_json::from_str(r#"{"myID":"X","uptime":1,"startTime":"","tilde":"/config"}"#)
+                .unwrap();
+        assert_eq!(status.tilde.as_deref(), Some("/config"));
+    }
+
+    // ========================================
+    // FOLDER VERSIONING
+    // ========================================
+
+    const VERSIONING_FOLDER: &str = r#"{"id":"notes","label":"Notes","path":"/data/notes","versioning":{"type":"","params":{},"cleanupIntervalS":3600,"fsPath":"","fsType":"basic"}}"#;
+
+    #[tokio::test]
+    async fn test_set_folder_versioning_gets_then_puts_whole_folder() {
+        let (url, mut requests) = crate::test_http::spawn_recording_stub(vec![
+            ("200 OK", VERSIONING_FOLDER),
+            ("200 OK", ""),
+        ])
+        .await;
+        let client = SyncthingClient::new(url, "key".to_string());
+        let params = BTreeMap::from([
+            ("keep".to_string(), "5".to_string()),
+            ("cleanoutDays".to_string(), "0".to_string()),
+        ]);
+        client
+            .set_folder_versioning("notes", "simple", &params)
+            .await
+            .unwrap();
+        assert_eq!(
+            requests.recv().await.unwrap().line,
+            "GET /rest/config/folders/notes HTTP/1.1"
+        );
+        let put = requests.recv().await.unwrap();
+        assert_eq!(put.line, "PUT /rest/config/folders/notes HTTP/1.1");
+        let body: serde_json::Value = serde_json::from_str(&put.body).unwrap();
+        assert_eq!(body["label"], "Notes");
+        assert_eq!(body["path"], "/data/notes");
+        assert_eq!(body["versioning"]["type"], "simple");
+        assert_eq!(
+            body["versioning"]["params"],
+            serde_json::json!({"keep": "5", "cleanoutDays": "0"})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_set_folder_versioning_sends_no_put_after_failed_get() {
+        let (url, mut requests) = crate::test_http::spawn_recording_stub(vec![(
+            "500 Internal Server Error",
+            "no such folder",
+        )])
+        .await;
+        let client = SyncthingClient::new(url, "key".to_string());
+        let result = client
+            .set_folder_versioning("notes", "simple", &BTreeMap::new())
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            requests.recv().await.unwrap().line,
+            "GET /rest/config/folders/notes HTTP/1.1"
+        );
+        let more =
+            tokio::time::timeout(std::time::Duration::from_millis(200), requests.recv()).await;
+        assert!(more.is_err(), "no second request expected");
+    }
+
+    #[tokio::test]
+    async fn test_set_folder_versioning_reports_put_failure() {
+        let (url, _requests) = crate::test_http::spawn_recording_stub(vec![
+            ("200 OK", VERSIONING_FOLDER),
+            ("500 Internal Server Error", "requested versioning type"),
+        ])
+        .await;
+        let client = SyncthingClient::new(url, "key".to_string());
+        let err = client
+            .set_folder_versioning("notes", "simple", &BTreeMap::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("500"), "{}", err);
+        assert!(err.contains("requested versioning type"), "{}", err);
     }
 }

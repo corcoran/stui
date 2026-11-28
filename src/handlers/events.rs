@@ -4173,6 +4173,7 @@ mod tests {
                 my_id: "MLCMR7B".to_string(),
                 uptime: 10,
                 start_time: String::new(),
+                tilde: None,
             }),
         }
     }

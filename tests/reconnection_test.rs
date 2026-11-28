@@ -83,6 +83,7 @@ fn test_folder_population_dismisses_setup_help() {
             paused: false,
             devices: vec![],
             group: None,
+            versioning: Default::default(),
         },
         stui::api::Folder {
             id: "test-folder-2".to_string(),
@@ -92,6 +93,7 @@ fn test_folder_population_dismisses_setup_help() {
             paused: false,
             devices: vec![],
             group: None,
+            versioning: Default::default(),
         },
     ];
 
@@ -149,6 +151,7 @@ fn test_complete_reconnection_flow() {
         paused: false,
         devices: vec![],
         group: None,
+        versioning: Default::default(),
     }];
 
     if !model.syncthing.folders.is_empty() {
@@ -188,6 +191,7 @@ fn test_reconnection_with_existing_folders_no_flag() {
         paused: false,
         devices: vec![],
         group: None,
+        versioning: Default::default(),
     }];
     model.ui.needs_folder_refresh = false;
 
@@ -371,6 +375,7 @@ fn test_complete_flow_after_dismissed_dialog() {
         paused: false,
         devices: vec![],
         group: None,
+        versioning: Default::default(),
     }];
 
     // Select first folder
