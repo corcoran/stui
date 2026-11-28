@@ -1,6 +1,7 @@
 //! Business Logic
 //!
 //! This module contains pure business logic functions that can be unit tested:
+//! - diff: Diff rows from two texts
 //! - display: How an item is shown (icon and status text)
 //! - errors: Error classification and formatting
 //! - file: File type detection and utilities
@@ -25,6 +26,7 @@ pub mod archive;
 pub mod clipboard;
 pub mod command;
 pub mod csv;
+pub mod diff;
 pub mod display;
 pub mod errors;
 pub mod file;

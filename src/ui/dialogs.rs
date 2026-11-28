@@ -850,23 +850,45 @@ fn render_preview_column(
             Some(g) => format!("{g} · {kind}"),
             None => kind,
         };
+        let diff_hint = if offers_diff(state) { ", d: diff" } else { "" };
         let title = match (view, state.raw_view) {
+            _ if shown_diff(state).is_some() => {
+                let target = if state.versions.as_ref().is_some_and(|v| v.has_current) {
+                    "current"
+                } else {
+                    "newest version"
+                };
+                format!("Diff to {target} (d: contents | {scroll_keys})")
+            }
             _ if archive.is_some() => format!("Preview (Archive | {})", scroll_keys),
             (Some(v), false) => format!(
-                "Preview ({}, r: raw | {})",
+                "Preview ({}, r: raw{} | {})",
                 source(v.label().to_string()),
+                diff_hint,
                 scroll_keys
             ),
             (Some(v), true) => format!(
-                "Preview ({}, r: {} | {})",
+                "Preview ({}, r: {}{} | {})",
                 source("Raw".to_string()),
                 v.rendered_word(),
+                diff_hint,
                 scroll_keys
             ),
             (None, _) => match &gzip {
-                Some(g) => format!("Preview ({g} | {})", scroll_keys),
-                None => format!("Preview ({})", scroll_keys),
+                Some(g) => format!("Preview ({g}{diff_hint} | {})", scroll_keys),
+                None if diff_hint.is_empty() => format!("Preview ({})", scroll_keys),
+                None => format!("Preview (d: diff | {})", scroll_keys),
             },
+        };
+        let too_large = matches!(state.diff, Some(crate::model::VersionDiff::TooLarge))
+            && state
+                .versions
+                .as_ref()
+                .is_some_and(|v| v.selected.is_some());
+        let title = if too_large && shown_diff(state).is_none() {
+            format!("{title} · too large to diff")
+        } else {
+            title
         };
         let title = format!("{prefix}{title}");
 
@@ -1053,6 +1075,25 @@ pub fn render_rescan_confirmation(f: &mut Frame, folder_label: &str) {
     f.render_widget(paragraph, dialog_area);
 }
 
+/// The diff rows drawn in place of the contents: a version is selected, `d` has not switched
+/// to the contents and the diff is text.
+fn shown_diff(state: &FileInfoPopupState) -> Option<&[crate::logic::diff::DiffRow]> {
+    let selected = state.versions.as_ref()?.selected.is_some();
+    match &state.diff {
+        Some(crate::model::VersionDiff::Rows(rows)) if selected && state.show_diff => Some(rows),
+        _ => None,
+    }
+}
+
+/// The contents are shown and `d` can switch to a diff.
+fn offers_diff(state: &FileInfoPopupState) -> bool {
+    let selected = state
+        .versions
+        .as_ref()
+        .is_some_and(|v| v.selected.is_some());
+    selected && !state.show_diff && matches!(state.diff, Some(crate::model::VersionDiff::Rows(_)))
+}
+
 /// The text preview's screen rows: the file parsed or formatted, then word-wrapped to
 /// `inner_width` unless it is art or a table, whose rows are cut off at the pane edge.
 fn preview_rows(
@@ -1061,6 +1102,19 @@ fn preview_rows(
     inner_width: u16,
     canvas_width: u16,
 ) -> Vec<ratatui::text::Line<'static>> {
+    if let Some(rows) = shown_diff(state) {
+        if rows.is_empty() {
+            let target = if state.versions.as_ref().is_some_and(|v| v.has_current) {
+                "the current file"
+            } else {
+                "the newest version"
+            };
+            return vec![ratatui::text::Line::from(format!(
+                "No differences from {target}"
+            ))];
+        }
+        return crate::logic::diff::screen_rows(rows, inner_width);
+    }
     let error_text;
     let content_str: &str = match &state.file_content {
         Ok(text) => text,
@@ -1138,6 +1192,8 @@ mod tests {
             scroll_offset: 0,
             raw_view,
             versions: None,
+            diff: None,
+            show_diff: true,
         }
     }
 
@@ -1950,6 +2006,135 @@ mod tests {
         let mut state = with_versions(40, Some(39), false);
         render_popup_rows(&mut state, false, 30, 10);
         let mut state = with_versions(40, None, false);
+        render_popup_rows(&mut state, false, 30, 10);
+    }
+
+    // ========================================
+    // VERSION DIFF
+    // ========================================
+
+    fn diffed(path: &str, diff: crate::model::VersionDiff, show: bool) -> FileInfoPopupState {
+        let mut state = with_versions(2, Some(0), false);
+        state.file_path = path.to_string();
+        state.diff = Some(diff);
+        state.show_diff = show;
+        state
+    }
+
+    fn some_rows() -> crate::model::VersionDiff {
+        crate::model::VersionDiff::Rows(std::sync::Arc::new(crate::logic::diff::diff_rows(
+            "old line\n",
+            "new line\n",
+            "a.txt  saved",
+            "a.txt  current",
+            crate::logic::diff::DIFF_TIMEOUT,
+        )))
+    }
+
+    #[test]
+    fn test_diff_drawn_with_title() {
+        let mut state = diffed("a.txt", some_rows(), true);
+        let rows = render_popup_rows(&mut state, false, 200, 30);
+        let text = rows.join("\n");
+        let prefix = version_prefix(&state);
+        let title = format!(
+            "{prefix}Diff to current (d: contents | ↑↓/j/k, ^d/^u, ^f/^b, gg/G, PgUp/PgDn)"
+        );
+        assert!(text.contains(&title), "{text}");
+        assert!(text.contains("-old line"), "{text}");
+        assert!(text.contains("+new line"), "{text}");
+        assert!(text.contains("@@ -1,1 +1,1 @@"), "{text}");
+    }
+
+    #[test]
+    fn test_contents_title_offers_diff() {
+        let mut state = diffed("a.md", some_rows(), false);
+        state.file_content = Ok("# Title".to_string());
+        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
+        assert!(
+            text.contains("Preview (Markdown, r: raw, d: diff | "),
+            "{text}"
+        );
+
+        let mut state = diffed("a.md", some_rows(), false);
+        state.file_content = Ok("# Title".to_string());
+        state.raw_view = true;
+        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
+        assert!(
+            text.contains("Preview (Raw, r: rendered, d: diff | "),
+            "{text}"
+        );
+
+        let mut state = diffed("a.txt", some_rows(), false);
+        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
+        assert!(text.contains("Preview (d: diff | "), "{text}");
+    }
+
+    #[test]
+    fn test_no_diff_title_without_rows() {
+        let mut state = with_versions(2, Some(0), false);
+        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
+        assert!(!text.contains("d: diff"), "{text}");
+        let mut state = diffed("a.txt", crate::model::VersionDiff::NotText, true);
+        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
+        assert!(!text.contains("d: diff"), "{text}");
+        assert!(!text.contains("Diff to"), "{text}");
+    }
+
+    #[test]
+    fn test_no_differences_message() {
+        let empty = crate::model::VersionDiff::Rows(std::sync::Arc::new(Vec::new()));
+        let mut state = diffed("a.txt", empty.clone(), true);
+        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
+        assert!(
+            text.contains("No differences from the current file"),
+            "{text}"
+        );
+
+        let mut state = diffed("a.txt", empty, true);
+        state.versions.as_mut().unwrap().has_current = false;
+        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
+        assert!(
+            text.contains("No differences from the newest version"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn test_deleted_diff_title_says_newest() {
+        let mut state = diffed("a.txt", some_rows(), true);
+        state.versions.as_mut().unwrap().has_current = false;
+        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
+        assert!(
+            text.contains("Diff to newest version (d: contents | "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn test_too_large_title_suffix() {
+        let mut state = diffed("a.txt", crate::model::VersionDiff::TooLarge, true);
+        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
+        assert!(text.contains(" · too large to diff"), "{text}");
+        assert!(text.contains("hello"), "{text}");
+    }
+
+    #[test]
+    fn test_toggling_show_diff_needs_rows_reset() {
+        let mut state = diffed("a.txt", some_rows(), true);
+        render_popup_rows(&mut state, false, 200, 30);
+        state.show_diff = false;
+        state.rendered_rows = None;
+        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
+        assert!(text.contains("hello"), "{text}");
+        assert!(!text.contains("-old line"), "{text}");
+    }
+
+    #[test]
+    fn test_diff_small_terminal_does_not_panic() {
+        let mut state = diffed("a.txt", some_rows(), true);
+        render_popup_rows(&mut state, false, 30, 10);
+        let mut state = diffed("a.txt", some_rows(), false);
         render_popup_rows(&mut state, false, 30, 10);
     }
 

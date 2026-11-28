@@ -1127,8 +1127,33 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 }
                 return Ok(());
             }
+            KeyCode::Char('d') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.model.ui.vim_command_state = model::VimCommandState::None;
+                match &popup_state.diff {
+                    None => app
+                        .model
+                        .ui
+                        .show_warning(crate::logic::versions::select_version_to_diff_message()),
+                    Some(model::VersionDiff::NotText | model::VersionDiff::TooLarge) => app
+                        .model
+                        .ui
+                        .show_info(crate::logic::versions::cannot_diff_message()),
+                    Some(model::VersionDiff::NoTarget) => app
+                        .model
+                        .ui
+                        .show_info(crate::logic::versions::no_diff_target_message()),
+                    Some(model::VersionDiff::Rows(_)) => {
+                        popup_state.show_diff = !popup_state.show_diff;
+                        popup_state.rendered_rows = None;
+                        popup_state.scroll_offset = 0;
+                    }
+                }
+                return Ok(());
+            }
             KeyCode::Char('r') => {
-                if crate::logic::file::has_rendered_view(popup_state.view_path()) {
+                let diff_shown = popup_state.show_diff
+                    && matches!(popup_state.diff, Some(model::VersionDiff::Rows(_)));
+                if !diff_shown && crate::logic::file::has_rendered_view(popup_state.view_path()) {
                     popup_state.raw_view = !popup_state.raw_view;
                     popup_state.scroll_offset = 0;
                 }

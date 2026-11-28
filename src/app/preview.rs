@@ -6,10 +6,14 @@
 //! - Binary file text extraction
 
 use crate::api::FileVersion;
+use crate::logic::diff::DIFF_TIMEOUT;
+use crate::logic::formatted::MAX_FORMATTED_BYTES;
 use crate::logic::versioning::VersionsLocation;
+use crate::model::{PreviewVersions, VersionDiff};
 use crate::{App, BrowseItem, Folder, ImageMetadata, ImagePreviewState, log_debug, logic, model};
 use anyhow::Result;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 impl App {
     /// Re-reads the previewed file, keeping the scroll position and raw view
@@ -57,6 +61,8 @@ impl App {
                     scroll_offset: 0,
                     raw_view: false,
                     versions: None,
+                    diff: None,
+                    show_diff: true,
                 });
                 return;
             }
@@ -82,6 +88,8 @@ impl App {
             scroll_offset: 0,
             raw_view: false,
             versions,
+            diff: None,
+            show_diff: true,
         });
 
         // A file that exists only as saved versions has no FileInfo
@@ -95,8 +103,9 @@ impl App {
         self.load_preview_entry().await;
     }
 
-    /// Reads the preview's selected entry, the current file or a saved version, into the
-    /// popup and shows it from the top. Reading a version leaves `exists_on_disk` alone.
+    /// Reads the preview's selected entry, the current file or a saved version with its diff,
+    /// into the popup and shows it from the top. Reading a version leaves `exists_on_disk`
+    /// alone.
     pub(crate) async fn load_preview_entry(&mut self) {
         let Some(popup) = self.model.ui.file_info_popup.as_ref() else {
             return;
@@ -107,18 +116,18 @@ impl App {
         let file_path = popup.file_path.clone();
         let browse_item = popup.browse_item.clone();
         let key = popup.image_key();
-        let version = popup.versions.as_ref().and_then(|v| {
-            v.selected_version()
-                .map(|version| (version.clone(), v.location.clone()))
-        });
+        let versions = popup.versions.clone();
+        let selected = versions
+            .as_ref()
+            .and_then(|v| Some((v, v.selected_version()?)));
 
         // Clear any old image state for this entry to prevent rendering artifacts
         self.image_state_map.remove(&key);
 
-        let is_current = version.is_none();
-        let mut read = match version {
-            Some((version, location)) => {
-                self.read_version(&folder.id, &file_path, &version, &location, key)
+        let is_current = selected.is_none();
+        let mut read = match selected {
+            Some((versions, version)) => {
+                self.read_version(&folder.id, &file_path, version, &versions.location, key)
                     .await
             }
             None => {
@@ -149,6 +158,14 @@ impl App {
             read.content = Err(logic::sync_states::locally_deleted_message().to_string());
         }
 
+        let diff = match selected {
+            Some((versions, version)) => Some(
+                self.version_diff(&folder, &file_path, versions, version, &read)
+                    .await,
+            ),
+            None => None,
+        };
+
         let Some(popup) = self.model.ui.file_info_popup.as_mut() else {
             return;
         };
@@ -167,6 +184,63 @@ impl App {
         popup.rendered_rows = None;
         popup.scroll_offset = 0;
         popup.raw_view = false;
+        popup.diff = diff;
+    }
+
+    /// The diff from saved `version` of `file_path`, read as `read`, to the current file or,
+    /// for a deleted file, to its newest version.
+    async fn version_diff(
+        &mut self,
+        folder: &Folder,
+        file_path: &str,
+        versions: &PreviewVersions,
+        version: &FileVersion,
+        read: &TextRead,
+    ) -> VersionDiff {
+        let Some(old) = read.text() else {
+            return VersionDiff::NotText;
+        };
+        let now = chrono::Local::now();
+        let (other, target) = if versions.has_current {
+            let host_path = host_path(&self.path_map, folder, file_path);
+            let read = read_host_file(&host_path, file_path).await;
+            (read, "current".to_string())
+        } else {
+            let newest = match versions.entries.first() {
+                Some(newest) if versions.selected != Some(0) => newest,
+                _ => return VersionDiff::NoTarget,
+            };
+            let key = format!("{file_path}~{}", newest.version_time);
+            let read = self
+                .read_version(&folder.id, file_path, newest, &versions.location, key)
+                .await;
+            (read, logic::versions::list_time(&newest.version_time, now))
+        };
+        let Some(new) = other.text() else {
+            return VersionDiff::NotText;
+        };
+        if old.len() > MAX_FORMATTED_BYTES || new.len() > MAX_FORMATTED_BYTES {
+            return VersionDiff::TooLarge;
+        }
+
+        let name = file_path.rsplit('/').next().unwrap_or(file_path);
+        let old_label = format!(
+            "{name}  {}",
+            logic::versions::list_time(&version.version_time, now)
+        );
+        let new_label = format!("{name}  {target}");
+        let (old, new) = (old.to_string(), new.to_string());
+        let rows = tokio::task::spawn_blocking(move || {
+            logic::diff::diff_rows(&old, &new, &old_label, &new_label, DIFF_TIMEOUT)
+        })
+        .await;
+        match rows {
+            Ok(rows) => VersionDiff::Rows(Arc::new(rows)),
+            Err(e) => {
+                log_debug(&format!("Diff of {file_path} failed: {e}"));
+                VersionDiff::NotText
+            }
+        }
     }
 
     /// Reads saved `version` of `file_path` from the first of its `version_paths` that
@@ -582,6 +656,16 @@ struct TextRead {
 }
 
 impl TextRead {
+    /// The decoded text, unless the read is an image, binary file, archive, ANSI art or error
+    fn text(&self) -> Option<&str> {
+        match &self.content {
+            Ok(text) if !self.is_binary && self.archive.is_none() && self.art.is_none() => {
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+
     fn failed(message: String, exists: bool) -> Self {
         TextRead {
             content: Err(message),

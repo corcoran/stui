@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 use crate::api::{BrowseItem, FileDetails, FileVersion, LocalChangedFile, LogLine, SyncState};
+use crate::logic::diff::DiffRow;
 use crate::logic::system_log::LogFilter;
 use crate::logic::versioning::VersionsLocation;
 
@@ -155,6 +156,10 @@ pub struct FileInfoPopupState {
     pub raw_view: bool,
     /// The file's saved versions; `None` when none are held for it
     pub versions: Option<PreviewVersions>,
+    /// The selected version's diff; `None` on Current
+    pub diff: Option<VersionDiff>,
+    /// Whether a version with diff rows shows them instead of its contents
+    pub show_diff: bool,
     // image_state moved to Runtime - ImagePreviewState is not Clone
 }
 
@@ -171,6 +176,19 @@ pub struct PreviewVersions {
     pub selected: Option<usize>,
     pub location: VersionsLocation,
     pub trash_can: bool,
+}
+
+/// A saved version compared with the current file or, for a deleted file, its newest version
+#[derive(Clone, Debug, PartialEq)]
+pub enum VersionDiff {
+    /// Empty when the two texts are the same
+    Rows(std::sync::Arc<Vec<DiffRow>>),
+    /// A side is over `MAX_FORMATTED_BYTES`
+    TooLarge,
+    /// The deleted file's newest version, which has nothing to compare with
+    NoTarget,
+    /// A side is an image, binary file, archive or ANSI art, or couldn't be read
+    NotText,
 }
 
 /// Preview rows for one pane width and raw/formatted choice. Holding them means a frame

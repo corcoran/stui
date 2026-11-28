@@ -3460,6 +3460,8 @@ mod tests {
             scroll_offset: 5,
             raw_view: false,
             versions: None,
+            diff: None,
+            show_diff: true,
         });
     }
 
@@ -3551,6 +3553,8 @@ mod tests {
             scroll_offset: 7,
             raw_view: true,
             versions: None,
+            diff: None,
+            show_diff: true,
         });
     }
 
@@ -5804,6 +5808,8 @@ mod tests {
             scroll_offset: 0,
             raw_view: false,
             versions: None,
+            diff: None,
+            show_diff: true,
         });
         (app, dir)
     }

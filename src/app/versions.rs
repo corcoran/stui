@@ -1843,6 +1843,352 @@ mod tests {
     }
 
     // ========================================
+    // PREVIEW DIFF
+    // ========================================
+
+    use crate::logic::diff::{DiffRow, DiffRowKind};
+    use crate::logic::formatted::MAX_FORMATTED_BYTES;
+    use crate::model::VersionDiff;
+
+    fn diff(app: &App) -> Option<&VersionDiff> {
+        popup(app).diff.as_ref()
+    }
+
+    /// The shown version's diff rows; panics when it has none
+    fn diff_rows(app: &App) -> &[DiffRow] {
+        match diff(app) {
+            Some(VersionDiff::Rows(rows)) => rows,
+            other => panic!("expected diff rows, got {other:?}"),
+        }
+    }
+
+    /// The text of each row of `kind`
+    fn texts(rows: &[DiffRow], kind: DiffRowKind) -> Vec<String> {
+        rows.iter()
+            .filter(|r| r.kind == kind)
+            .map(|r| r.segments.iter().map(|(_, s)| s.as_str()).collect())
+            .collect()
+    }
+
+    fn saved(time: &str) -> String {
+        crate::logic::versions::list_time(time, chrono::Local::now())
+    }
+
+    #[tokio::test]
+    async fn test_version_diff_against_current() {
+        let (mut app, _rx, dir) = versioned_folder("diff", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+
+        let rows = diff_rows(&app);
+        assert_eq!(
+            texts(rows, DiffRowKind::FileHeader),
+            [
+                format!("--- notes.md  {}", saved(NEWER)),
+                "+++ notes.md  current".to_string()
+            ]
+        );
+        assert_eq!(texts(rows, DiffRowKind::Removed), ["newest"]);
+        assert_eq!(texts(rows, DiffRowKind::Added), ["current"]);
+        assert!(popup(&app).show_diff);
+        assert_eq!(content(&app), Ok("newest\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_diff_labels_name_the_file_without_its_folder() {
+        let (mut app, _rx, dir) = versioned_folder("diffsub", &[]);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join(".stversions/sub")).unwrap();
+        std::fs::write(dir.join("sub/deep.md"), "current\n").unwrap();
+        std::fs::write(
+            dir.join(".stversions/sub/deep~20261127-143005.md"),
+            "newest\n",
+        )
+        .unwrap();
+        app.model
+            .syncthing
+            .versions
+            .get_mut("docs")
+            .unwrap()
+            .by_path
+            .as_mut()
+            .unwrap()
+            .insert("sub/deep.md".to_string(), vec![version(NEWER)]);
+        preview(&mut app, "sub/deep.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+
+        assert_eq!(
+            texts(diff_rows(&app), DiffRowKind::FileHeader),
+            [
+                format!("--- deep.md  {}", saved(NEWER)),
+                "+++ deep.md  current".to_string()
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_current_has_no_diff() {
+        let (mut app, _rx, dir) = versioned_folder("nodiff", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        assert_eq!(diff(&app), None);
+
+        press(&mut app, KeyCode::Char(']')).await;
+        assert!(diff(&app).is_some());
+        press(&mut app, KeyCode::Char('[')).await;
+        assert_eq!(entry(&app), None);
+        assert_eq!(diff(&app), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_identical_version_has_empty_rows() {
+        let (mut app, _rx, dir) = versioned_folder("same", &[(NEWER_FILE, b"current\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        assert!(diff_rows(&app).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_binary_version_is_not_text() {
+        let (mut app, _rx, dir) = versioned_folder("bindiff", &[(NEWER_FILE, b"new\0est\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        assert!(popup(&app).is_binary);
+        assert_eq!(diff(&app), Some(&VersionDiff::NotText));
+
+        // OLDER is not on disk
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(entry(&app), Some(1));
+        assert!(content(&app).is_err());
+        assert_eq!(diff(&app), Some(&VersionDiff::NotText));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_binary_current_file_is_not_text() {
+        let (mut app, _rx, dir) = versioned_folder("bincurrent", &[(NEWER_FILE, b"newest\n")]);
+        std::fs::write(dir.join("notes.md"), b"cur\0rent\n").unwrap();
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(content(&app), Ok("newest\n"));
+        assert_eq!(diff(&app), Some(&VersionDiff::NotText));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_deleted_file_diffs_against_newest() {
+        let (mut app, _rx, dir) = versioned_folder(
+            "diffgone",
+            &[
+                ("gone~20261127-143005.md", b"gone newest\n"),
+                ("gone~20261120-090000.md", b"gone older\n"),
+            ],
+        );
+        app.model.navigation.breadcrumb_trail[0]
+            .deleted_rows
+            .insert("gone.md".to_string());
+        app.model
+            .syncthing
+            .versions
+            .get_mut("docs")
+            .unwrap()
+            .by_path
+            .as_mut()
+            .unwrap()
+            .insert("gone.md".to_string(), vec![version(NEWER), version(OLDER)]);
+        preview(&mut app, "gone.md").await;
+        assert_eq!(entry(&app), Some(0));
+        assert_eq!(diff(&app), Some(&VersionDiff::NoTarget));
+
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(entry(&app), Some(1));
+        assert_eq!(content(&app), Ok("gone older\n"));
+        let rows = diff_rows(&app);
+        assert_eq!(
+            texts(rows, DiffRowKind::FileHeader),
+            [
+                format!("--- gone.md  {}", saved(OLDER)),
+                format!("+++ gone.md  {}", saved(NEWER))
+            ]
+        );
+        assert_eq!(texts(rows, DiffRowKind::Removed), ["gone older"]);
+        assert_eq!(texts(rows, DiffRowKind::Added), ["gone newest"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_too_large_to_diff() {
+        let over = vec![b'a'; MAX_FORMATTED_BYTES + 1];
+        let limit = vec![b'a'; MAX_FORMATTED_BYTES];
+        let (mut app, _rx, dir) =
+            versioned_folder("toolarge", &[(NEWER_FILE, &over), (OLDER_FILE, &limit)]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        assert!(content(&app).is_ok());
+        assert_eq!(diff(&app), Some(&VersionDiff::TooLarge));
+
+        press(&mut app, KeyCode::Char(']')).await;
+        assert!(!diff_rows(&app).is_empty());
+
+        std::fs::write(dir.join("notes.md"), &over).unwrap();
+        app.load_preview_entry().await;
+        assert_eq!(diff(&app), Some(&VersionDiff::TooLarge));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_show_diff_holds_while_stepping_and_resets_for_another_file() {
+        let (mut app, _rx, dir) = versioned_folder(
+            "showdiff",
+            &[(NEWER_FILE, b"newest\n"), (OLDER_FILE, b"older\n")],
+        );
+        preview(&mut app, "notes.md").await;
+        assert!(popup(&app).show_diff);
+        press(&mut app, KeyCode::Char(']')).await;
+        app.model.ui.file_info_popup.as_mut().unwrap().show_diff = false;
+
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(entry(&app), Some(1));
+        assert!(!popup(&app).show_diff);
+        press(&mut app, KeyCode::Char(']')).await;
+        assert_eq!(entry(&app), None);
+        assert!(!popup(&app).show_diff);
+
+        press_with(&mut app, KeyCode::Down, KeyModifiers::SHIFT).await;
+        assert_eq!(popup(&app).file_path, "other.md");
+        assert!(popup(&app).show_diff);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_d_toggles_and_resets_rows() {
+        let (mut app, _rx, dir) = versioned_folder("dkey", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        assert!(popup(&app).show_diff);
+        app.model.ui.file_info_popup.as_mut().unwrap().scroll_offset = 7;
+        app.model.ui.file_info_popup.as_mut().unwrap().rendered_rows =
+            Some(crate::model::types::RenderedRows {
+                width: 10,
+                raw_view: false,
+                rows: std::sync::Arc::new(Vec::new()),
+            });
+
+        press(&mut app, KeyCode::Char('d')).await;
+        assert!(!popup(&app).show_diff);
+        assert!(popup(&app).rendered_rows.is_none());
+        assert_eq!(popup(&app).scroll_offset, 0);
+
+        press(&mut app, KeyCode::Char('d')).await;
+        assert!(popup(&app).show_diff);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_ctrl_d_still_scrolls() {
+        let (mut app, _rx, dir) = versioned_folder("ctrld", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        press_with(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+        assert!(popup(&app).show_diff);
+        assert_eq!(popup(&app).scroll_offset, 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_d_on_current_warns() {
+        let (mut app, _rx, dir) = versioned_folder("dcur", &[(NEWER_FILE, b"newest\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char('d')).await;
+        assert_eq!(
+            toast(&app),
+            Some((
+                "Select a version with ] to diff it".to_string(),
+                ToastKind::Warning
+            ))
+        );
+        assert!(popup(&app).show_diff);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_d_on_binary_toasts() {
+        let (mut app, _rx, dir) = versioned_folder("dbin", &[(NEWER_FILE, b"new\0est\n")]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        press(&mut app, KeyCode::Char('d')).await;
+        assert_eq!(
+            toast(&app),
+            Some(("This file can't be diffed".to_string(), ToastKind::Info))
+        );
+        assert!(popup(&app).show_diff);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_d_on_too_large_toasts() {
+        let over = vec![b'a'; MAX_FORMATTED_BYTES + 1];
+        let (mut app, _rx, dir) = versioned_folder("dbig", &[(NEWER_FILE, &over)]);
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        press(&mut app, KeyCode::Char('d')).await;
+        assert_eq!(
+            toast(&app),
+            Some(("This file can't be diffed".to_string(), ToastKind::Info))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_d_on_newest_deleted_toasts() {
+        let (mut app, _rx, dir) =
+            versioned_folder("dgone", &[("gone~20261127-143005.md", b"gone newest\n")]);
+        app.model.navigation.breadcrumb_trail[0]
+            .deleted_rows
+            .insert("gone.md".to_string());
+        app.model
+            .syncthing
+            .versions
+            .get_mut("docs")
+            .unwrap()
+            .by_path
+            .as_mut()
+            .unwrap()
+            .insert("gone.md".to_string(), vec![version(NEWER)]);
+        preview(&mut app, "gone.md").await;
+        assert_eq!(diff(&app), Some(&VersionDiff::NoTarget));
+        press(&mut app, KeyCode::Char('d')).await;
+        assert_eq!(
+            toast(&app),
+            Some((
+                "The newest version has nothing to compare with".to_string(),
+                ToastKind::Info
+            ))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_r_does_nothing_on_diff() {
+        let (mut app, _rx, dir) = versioned_folder("rdiff", &[(NEWER_FILE, b"newest\n")]);
+        std::fs::write(dir.join("notes.md"), "current\n").unwrap();
+        preview(&mut app, "notes.md").await;
+        press(&mut app, KeyCode::Char(']')).await;
+        // A rendered type: r would flip raw_view if it were not blocked
+        app.model.ui.file_info_popup.as_mut().unwrap().file_path = "notes.json".to_string();
+        press(&mut app, KeyCode::Char('r')).await;
+        assert!(!popup(&app).raw_view);
+
+        press(&mut app, KeyCode::Char('d')).await;
+        press(&mut app, KeyCode::Char('r')).await;
+        assert!(popup(&app).raw_view);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ========================================
     // DELETED ROWS
     // ========================================
 

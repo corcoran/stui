@@ -249,6 +249,18 @@ pub fn missing_version_message() -> &'static str {
     "This version is no longer on disk"
 }
 
+pub fn select_version_to_diff_message() -> &'static str {
+    "Select a version with ] to diff it"
+}
+
+pub fn cannot_diff_message() -> &'static str {
+    "This file can't be diffed"
+}
+
+pub fn no_diff_target_message() -> &'static str {
+    "The newest version has nothing to compare with"
+}
+
 pub fn unmapped_versions_message(container: &str) -> String {
     format!(
         "Versions are stored in {container}, which isn't mapped to this machine. \

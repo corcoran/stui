@@ -580,6 +580,8 @@ mod tests {
             scroll_offset: 0,
             raw_view: false,
             versions: None,
+            diff: None,
+            show_diff: true,
         });
         assert!(modal_open(&model));
     }
@@ -669,6 +671,8 @@ mod tests {
             scroll_offset: 0,
             raw_view: false,
             versions: None,
+            diff: None,
+            show_diff: true,
         });
     }
 
