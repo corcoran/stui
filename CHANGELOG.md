@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Syncthing log moved from `v` to `L`
 - The status bar's activity times read `5m ago` instead of `5 min ago`, and `Shared with 3 devices` reads `3 devices`
 
+### 🐛 Bug Fixes
+
+- Pausing, resuming, changing a folder's type or moving it to a group no longer resets the folder's other settings (rescan interval, file watcher, minimum free disk, max conflicts) on Syncthing 1.29.6 through 2.1.1
+
 ---
 
 ## [0.15.0] - 2026-11-25

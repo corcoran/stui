@@ -413,7 +413,7 @@ fn collect_file_paths(nodes: &[BrowseNode], dir: &str, out: &mut Vec<String>) {
     }
 }
 
-const FOLDER_CONFIG_PATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const FOLDER_CONFIG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct SyncthingClient {
@@ -1108,127 +1108,52 @@ impl SyncthingClient {
     }
 
     /// Pause or resume a folder
-    ///
-    /// Uses PATCH /rest/config/folders/{id} to set the paused state
     pub async fn set_folder_paused(&self, folder_id: &str, paused: bool) -> Result<()> {
-        let url = format!(
-            "{}/rest/config/folders/{}",
-            self.base_url,
-            urlencoding::encode(folder_id)
-        );
-
-        let payload = serde_json::json!({
-            "paused": paused
-        });
-
-        let response = self
-            .client
-            .patch(&url)
-            .header("X-API-Key", &self.api_key)
-            .header("Content-Type", "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .context("Failed to set folder paused state")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "Failed to {} folder: {} - {}",
-                if paused { "pause" } else { "resume" },
-                status,
-                text
-            );
-        }
-
-        Ok(())
+        self.rewrite_folder_config(folder_id, FOLDER_CONFIG_TIMEOUT, |folder| {
+            with_field(folder, "paused", serde_json::json!(paused))
+        })
+        .await
     }
 
     /// Set a folder's group (Syncthing 2.1+); "" removes it from its group
     pub async fn set_folder_group(&self, folder_id: &str, group: &str) -> Result<()> {
-        self.patch_folder_config(
-            folder_id,
-            serde_json::json!({ "group": group }),
-            FOLDER_CONFIG_PATCH_TIMEOUT,
-        )
+        self.rewrite_folder_config(folder_id, FOLDER_CONFIG_TIMEOUT, |folder| {
+            with_field(folder, "group", serde_json::json!(group))
+        })
         .await
     }
 
-    /// PATCH `/rest/config/folders/<id>` with `payload`. The key handler awaits this, so
-    /// `timeout` bounds how long the UI can block on an unresponsive host.
-    async fn patch_folder_config(
-        &self,
-        folder_id: &str,
-        payload: serde_json::Value,
-        timeout: std::time::Duration,
-    ) -> Result<()> {
-        let url = format!(
-            "{}/rest/config/folders/{}",
-            self.base_url,
-            urlencoding::encode(folder_id)
-        );
-        let response = self
-            .client
-            .patch(&url)
-            .header("X-API-Key", &self.api_key)
-            .header("Content-Type", "application/json")
-            .json(&payload)
-            .timeout(timeout)
-            .send()
-            .await
-            .context("Failed to update folder config")?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("{} - {}", status, text);
-        }
-        Ok(())
-    }
-
-    /// Change folder type
-    ///
-    /// Uses PATCH /rest/config/folders/{id} to set the folder type
-    /// Valid types: "sendonly", "sendreceive", "receiveonly"
+    /// Change a folder's type: "sendonly", "sendreceive" or "receiveonly"
     pub async fn set_folder_type(&self, folder_id: &str, folder_type: &str) -> Result<()> {
-        let url = format!(
-            "{}/rest/config/folders/{}",
-            self.base_url,
-            urlencoding::encode(folder_id)
-        );
-
-        let payload = serde_json::json!({
-            "type": folder_type
-        });
-
-        let response = self
-            .client
-            .patch(&url)
-            .header("X-API-Key", &self.api_key)
-            .header("Content-Type", "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .context("Failed to set folder type")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to set folder type: {} - {}", status, text);
-        }
-
-        Ok(())
+        self.rewrite_folder_config(folder_id, FOLDER_CONFIG_TIMEOUT, |folder| {
+            with_field(folder, "type", serde_json::json!(folder_type))
+        })
+        .await
     }
 
-    /// Set a folder's versioning by GETting the folder as raw JSON and PUTting it back with only
-    /// `versioning` replaced. PATCH would merge `versioning.params` (stale keys stay) and, on
-    /// Syncthing 1.29.6 to 2.1.1, reset the folder's other settings; PUT decodes onto a default
-    /// folder, so every field must be sent back.
+    /// Set a folder's versioning; `params` hold only the new type's keys
     pub async fn set_folder_versioning(
         &self,
         folder_id: &str,
         versioning_type: &str,
         params: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.rewrite_folder_config(folder_id, FOLDER_CONFIG_TIMEOUT, |folder| {
+            crate::logic::versioning::with_versioning(folder, versioning_type, params)
+        })
+        .await
+    }
+
+    /// GET `/rest/config/folders/<id>` as raw JSON, apply `edit`, and PUT the whole folder back.
+    /// PUT decodes onto a default folder, so every field must be sent. PATCH would merge
+    /// `versioning.params` and, on Syncthing 1.29.6 to 2.1.1, reset the folder's other
+    /// default-tagged settings. A change made elsewhere between the GET and the PUT is
+    /// overwritten. The key handlers await this, so `timeout` bounds each request.
+    async fn rewrite_folder_config(
+        &self,
+        folder_id: &str,
+        timeout: std::time::Duration,
+        edit: impl FnOnce(serde_json::Value) -> Result<serde_json::Value>,
     ) -> Result<()> {
         let url = format!(
             "{}/rest/config/folders/{}",
@@ -1239,7 +1164,7 @@ impl SyncthingClient {
             .client
             .get(&url)
             .header("X-API-Key", &self.api_key)
-            .timeout(FOLDER_CONFIG_PATCH_TIMEOUT)
+            .timeout(timeout)
             .send()
             .await
             .context("Failed to read folder config")?;
@@ -1252,7 +1177,7 @@ impl SyncthingClient {
             .json()
             .await
             .context("Failed to parse folder config")?;
-        let folder = crate::logic::versioning::with_versioning(folder, versioning_type, params)?;
+        let folder = edit(folder)?;
 
         let response = self
             .client
@@ -1260,7 +1185,7 @@ impl SyncthingClient {
             .header("X-API-Key", &self.api_key)
             .header("Content-Type", "application/json")
             .json(&folder)
-            .timeout(FOLDER_CONFIG_PATCH_TIMEOUT)
+            .timeout(timeout)
             .send()
             .await
             .context("Failed to update folder config")?;
@@ -1271,6 +1196,19 @@ impl SyncthingClient {
         }
         Ok(())
     }
+}
+
+/// `folder` (a folder config object) with `key` set to `value`
+fn with_field(
+    mut folder: serde_json::Value,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<serde_json::Value> {
+    folder
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("folder config is not a JSON object"))?
+        .insert(key.to_string(), value);
+    Ok(folder)
 }
 
 impl FileDetails {
@@ -1404,7 +1342,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_folder_config_patch_times_out_on_silent_server() {
+    async fn test_folder_config_save_times_out_on_silent_server() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1415,10 +1353,10 @@ mod tests {
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            client.patch_folder_config(
+            client.rewrite_folder_config(
                 "photos",
-                serde_json::json!({ "group": "Work" }),
                 std::time::Duration::from_millis(200),
+                |folder| with_field(folder, "group", serde_json::json!("Work")),
             ),
         )
         .await
@@ -1910,6 +1848,134 @@ mod tests {
             .to_string();
         assert!(err.contains("500"), "{}", err);
         assert!(err.contains("requested versioning type"), "{}", err);
+    }
+
+    // ========================================
+    // FOLDER CONFIG SAVES
+    // ========================================
+
+    const CUSTOM_FOLDER: &str = r#"{"id":"notes","label":"Notes","path":"/data/notes","type":"sendreceive","paused":false,"group":"","rescanIntervalS":86400,"fsWatcherEnabled":false,"maxConflicts":-1,"versioning":{"type":"simple","params":{"keep":"5"},"cleanupIntervalS":3600,"fsPath":"","fsType":"basic"}}"#;
+
+    /// Runs `save` against a stub serving `CUSTOM_FOLDER` and then `put_reply`; returns the
+    /// request lines and the PUT body
+    async fn save_folder<F, Fut>(
+        put_reply: (&'static str, &'static str),
+        save: F,
+    ) -> (Result<()>, Vec<String>, Option<serde_json::Value>)
+    where
+        F: FnOnce(SyncthingClient) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let (url, mut requests) =
+            crate::test_http::spawn_recording_stub(vec![("200 OK", CUSTOM_FOLDER), put_reply])
+                .await;
+        let result = save(SyncthingClient::new(url, "key".to_string())).await;
+        let mut lines = Vec::new();
+        let mut put_body = None;
+        while let Ok(Some(request)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), requests.recv()).await
+        {
+            if request.line.starts_with("PUT ") {
+                put_body = serde_json::from_str(&request.body).ok();
+            }
+            lines.push(request.line);
+        }
+        (result, lines, put_body)
+    }
+
+    fn assert_custom_settings_kept(body: &serde_json::Value) {
+        assert_eq!(body["label"], "Notes");
+        assert_eq!(body["path"], "/data/notes");
+        assert_eq!(body["rescanIntervalS"], 86400);
+        assert_eq!(body["fsWatcherEnabled"], false);
+        assert_eq!(body["maxConflicts"], -1);
+        assert_eq!(body["versioning"]["type"], "simple");
+        assert_eq!(body["versioning"]["params"]["keep"], "5");
+    }
+
+    const GET_THEN_PUT: [&str; 2] = [
+        "GET /rest/config/folders/notes HTTP/1.1",
+        "PUT /rest/config/folders/notes HTTP/1.1",
+    ];
+
+    #[tokio::test]
+    async fn test_set_folder_paused_puts_whole_folder() {
+        let (result, lines, body) = save_folder(("200 OK", ""), |client| async move {
+            client.set_folder_paused("notes", true).await
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(lines, GET_THEN_PUT);
+        let body = body.expect("PUT body");
+        assert_eq!(body["paused"], true);
+        assert_eq!(body["type"], "sendreceive");
+        assert_custom_settings_kept(&body);
+    }
+
+    #[tokio::test]
+    async fn test_set_folder_type_puts_whole_folder() {
+        let (result, lines, body) = save_folder(("200 OK", ""), |client| async move {
+            client.set_folder_type("notes", "receiveonly").await
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(lines, GET_THEN_PUT);
+        let body = body.expect("PUT body");
+        assert_eq!(body["type"], "receiveonly");
+        assert_eq!(body["paused"], false);
+        assert_custom_settings_kept(&body);
+    }
+
+    #[tokio::test]
+    async fn test_set_folder_group_puts_whole_folder() {
+        let (result, lines, body) = save_folder(("200 OK", ""), |client| async move {
+            client.set_folder_group("notes", "Work").await
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(lines, GET_THEN_PUT);
+        let body = body.expect("PUT body");
+        assert_eq!(body["group"], "Work");
+        assert_custom_settings_kept(&body);
+    }
+
+    #[tokio::test]
+    async fn test_folder_setters_send_no_put_after_failed_get() {
+        for setter in ["paused", "type", "group"] {
+            let (url, mut requests) = crate::test_http::spawn_recording_stub(vec![(
+                "500 Internal Server Error",
+                "no such folder",
+            )])
+            .await;
+            let client = SyncthingClient::new(url, "key".to_string());
+            let result = match setter {
+                "paused" => client.set_folder_paused("notes", true).await,
+                "type" => client.set_folder_type("notes", "sendonly").await,
+                _ => client.set_folder_group("notes", "Work").await,
+            };
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("no such folder"), "{setter}: {err}");
+            assert_eq!(
+                requests.recv().await.unwrap().line,
+                "GET /rest/config/folders/notes HTTP/1.1"
+            );
+            let more =
+                tokio::time::timeout(std::time::Duration::from_millis(200), requests.recv()).await;
+            assert!(more.is_err(), "{setter}: no second request expected");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_folder_setters_report_put_failure() {
+        let (result, lines, _) = save_folder(
+            ("500 Internal Server Error", "folder is busy"),
+            |client| async move { client.set_folder_paused("notes", true).await },
+        )
+        .await;
+        assert_eq!(lines, GET_THEN_PUT);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("500"), "{err}");
+        assert!(err.contains("folder is busy"), "{err}");
     }
 
     // ========================================

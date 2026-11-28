@@ -3769,6 +3769,44 @@ mod tests {
         (format!("http://{}", addr), captured)
     }
 
+    /// Stub that serves a folder config to the GET of a folder save and accepts its PUT
+    async fn spawn_folder_config_stub() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<crate::test_http::RecordedRequest>,
+    ) {
+        crate::test_http::spawn_recording_stub(vec![
+            ("200 OK", r#"{"id":"folder","rescanIntervalS":86400}"#),
+            ("200 OK", ""),
+        ])
+        .await
+    }
+
+    /// The PUT body of a folder save, after checking that a GET of the same folder came first
+    async fn saved_folder(
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<crate::test_http::RecordedRequest>,
+        folder_id: &str,
+    ) -> serde_json::Value {
+        let mut next = async || {
+            tokio::time::timeout(std::time::Duration::from_secs(2), requests.recv())
+                .await
+                .expect("request sent")
+                .expect("stub running")
+        };
+        let get = next().await;
+        assert_eq!(
+            get.line,
+            format!("GET /rest/config/folders/{folder_id} HTTP/1.1")
+        );
+        let put = next().await;
+        assert_eq!(
+            put.line,
+            format!("PUT /rest/config/folders/{folder_id} HTTP/1.1")
+        );
+        let body: serde_json::Value = serde_json::from_str(&put.body).expect("PUT body is JSON");
+        assert_eq!(body["rescanIntervalS"], 86400, "other settings kept");
+        body
+    }
+
     #[tokio::test]
     async fn test_test_app_client_uses_configured_url_and_key() {
         let (stub_url, captured) = spawn_capturing_stub().await;
@@ -4033,21 +4071,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_menu_apply_sends_patch_and_regroups() {
-        let (url, captured) = spawn_capturing_stub().await;
+    async fn test_menu_apply_saves_group_and_regroups() {
+        let (url, mut requests) = spawn_folder_config_stub().await;
         let mut app = app_with_groups(create_test_app_at(&url).0, "photos");
 
         press(&mut app, crossterm::event::KeyCode::Char('e')).await;
         press(&mut app, crossterm::event::KeyCode::Char('j')).await;
         press(&mut app, crossterm::event::KeyCode::Enter).await;
 
-        let request = captured.lock().unwrap().clone().expect("PATCH sent");
-        assert!(
-            request.starts_with("PATCH /rest/config/folders/photos"),
-            "{}",
-            request
-        );
-        assert!(request.contains(r#""group":"Work""#), "{}", request);
+        assert_eq!(saved_folder(&mut requests, "photos").await["group"], "Work");
         assert_eq!(
             toast_of(&app),
             (
@@ -4074,7 +4106,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_no_group_toast() {
-        let (url, captured) = spawn_capturing_stub().await;
+        let (url, mut requests) = spawn_folder_config_stub().await;
         let mut app = app_with_groups(create_test_app_at(&url).0, "photos");
 
         press(&mut app, crossterm::event::KeyCode::Char('e')).await;
@@ -4082,8 +4114,7 @@ mod tests {
         press(&mut app, crossterm::event::KeyCode::Down).await;
         press(&mut app, crossterm::event::KeyCode::Enter).await;
 
-        let request = captured.lock().unwrap().clone().expect("PATCH sent");
-        assert!(request.contains(r#""group":"""#), "{}", request);
+        assert_eq!(saved_folder(&mut requests, "photos").await["group"], "");
         assert_eq!(toast_of(&app).0, "Photos removed from its group");
         assert_eq!(group_of(&app, "photos").as_deref(), Some(""));
     }
@@ -4099,7 +4130,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_new_group_input_flow() {
-        let (url, captured) = spawn_capturing_stub().await;
+        let (url, mut requests) = spawn_folder_config_stub().await;
         let mut app = app_with_groups(create_test_app_at(&url).0, "docs");
         open_new_group_input(&mut app).await;
 
@@ -4115,8 +4146,10 @@ mod tests {
         );
         press(&mut app, crossterm::event::KeyCode::Enter).await;
 
-        let request = captured.lock().unwrap().clone().expect("PATCH sent");
-        assert!(request.contains(r#""group":"Clients""#), "{}", request);
+        assert_eq!(
+            saved_folder(&mut requests, "docs").await["group"],
+            "Clients"
+        );
         assert!(app.model.ui.group_name_input.is_none());
         assert_eq!(toast_of(&app).0, "Documents moved to Clients");
     }
@@ -4137,15 +4170,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_new_group_reuses_existing_case() {
-        let (url, captured) = spawn_capturing_stub().await;
+        let (url, mut requests) = spawn_folder_config_stub().await;
         let mut app = app_with_groups(create_test_app_at(&url).0, "docs");
         open_new_group_input(&mut app).await;
 
         type_text(&mut app, "work").await;
         press(&mut app, crossterm::event::KeyCode::Enter).await;
 
-        let request = captured.lock().unwrap().clone().expect("PATCH sent");
-        assert!(request.contains(r#""group":"Work""#), "{}", request);
+        assert_eq!(saved_folder(&mut requests, "docs").await["group"], "Work");
     }
 
     #[tokio::test]
@@ -4293,7 +4325,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_pausing_selected_folder_clears_its_pane() {
-        let (url, _captured) = spawn_capturing_stub().await;
+        let (url, mut requests) = spawn_folder_config_stub().await;
         let (mut app, _rx) = create_test_app_at(&url);
         folder_list_previewing_media(&mut app, false);
         app.model.ui.confirm_action = Some(crate::model::ConfirmAction::PauseResume {
@@ -4304,13 +4336,14 @@ mod tests {
 
         press(&mut app, crossterm::event::KeyCode::Char('y')).await;
 
+        assert_eq!(saved_folder(&mut requests, "media").await["paused"], true);
         assert!(app.model.selected_folder().unwrap().paused);
         assert!(app.model.navigation.breadcrumb_trail.is_empty());
     }
 
     #[tokio::test]
     async fn test_resuming_folder_marks_it_unpaused() {
-        let (url, _captured) = spawn_capturing_stub().await;
+        let (url, mut requests) = spawn_folder_config_stub().await;
         let (mut app, _rx) = create_test_app_at(&url);
         app.model.set_folders(vec![pausable_folder("vault", true)]);
         app.model.navigation.folders_state_selection = Some(0);
@@ -4322,6 +4355,7 @@ mod tests {
 
         press(&mut app, crossterm::event::KeyCode::Char('y')).await;
 
+        assert_eq!(saved_folder(&mut requests, "vault").await["paused"], false);
         assert!(!app.model.selected_folder().unwrap().paused);
     }
 

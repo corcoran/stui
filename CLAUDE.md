@@ -406,7 +406,7 @@ Display visual indicators for file/folder states following `<file|dir><status>` 
 - `c`: **Context-aware action**:
   - **Folder view** (focus_level == 0): Change folder type (Send Only, Send & Receive, Receive Only) with selection menu
   - **Breadcrumb view** (focus_level > 0): Copy file/directory path (mapped host path) with `clipboard_command`, or through the terminal with OSC 52 when it is unset
-- `e`: **Folder group** (folder view, Syncthing 2.1+): menu of existing groups, `No group` and `New group…` (one-line name input; a case-insensitive match reuses the existing spelling). Saves with PATCH `/rest/config/folders/<id>` `{"group": …}`. Syncthing without groups (no `group` field in folder configs) gets a warning toast naming its version instead
+- `e`: **Folder group** (folder view, Syncthing 2.1+): menu of existing groups, `No group` and `New group…` (one-line name input; a case-insensitive match reuses the existing spelling). Saves by rewriting the whole folder (`SyncthingClient::rewrite_folder_config`). Syncthing without groups (no `group` field in folder configs) gets a warning toast naming its version instead
 - `i`: Toggle ignore state (add/remove from `.stignore`) via `PUT /rest/db/ignores`
 - `I`: Ignore AND delete locally (immediate action, no confirmation)
 - `o`: Open a file with `open_command` (started in the background) or with the editor inside stui's window (`editor`, else `$VISUAL`, else `$EDITOR`; with none, `o` warns). `logic::open::open_with`: over SSH or without a desktop session text files and directories go to the editor and binary files are blocked with a warning; on the desktop, text files go to the editor when `open_text_in_editor` is set. `o` in the preview opens the previewed file the same way, and `run_app` reloads the preview after an editor returns. In folder view, `o` always opens the Syncthing web UI with `open_command`
@@ -468,7 +468,7 @@ CLI flags: `--debug`, `--vim`, `--config <path>`
 
 ```
 /rest/system/config                           # Get folders and devices
-/rest/config/folders/<id>                     # PATCH to modify folder config (e.g., pause/resume, folder type); GET + PUT the whole folder for versioning (PATCH merges versioning.params)
+/rest/config/folders/<id>                     # GET + PUT the whole folder for every edit (pause, type, group, versioning); never PATCH: on 1.29.6-2.1.1 it resets the folder's other settings
 /rest/db/status?folder=<id>                   # Folder sync status (with sequence numbers)
 /rest/db/browse?folder=<id>[&prefix=subdir/]  # Browse contents
 /rest/db/file?folder=<id>&file=<path>         # Get file sync details
@@ -685,7 +685,7 @@ How-to, helpers, seeded data, and gotchas: `demo/README.md`.
 5. Update hotkey legend in `src/ui/legend.rs` with context guards
 
 **Example 1: Pause/Resume Feature (confirmation dialog pattern)**
-- API: `src/api.rs` - `set_folder_paused()` using PATCH `/rest/config/folders/{id}`
+- API: `src/api.rs` - `set_folder_paused()`, a GET + PUT of `/rest/config/folders/{id}` through `rewrite_folder_config`
 - State: `model.ui.confirm_pause_resume: Option<(folder_id, label, is_paused)>`
 - Keybinding: `KeyCode::Char('p') if focus_level == 0` opens confirmation
 - Confirmation: Handles 'y' (execute), 'n'/Esc (cancel)
@@ -695,7 +695,7 @@ How-to, helpers, seeded data, and gotchas: `demo/README.md`.
 - Visual: Pause icon (⏸ emoji /  nerdfont) via `FolderState::Paused`
 
 **Example 2: Change Folder Type (selection menu pattern)**
-- API: `src/api.rs` - `set_folder_type()` using PATCH `/rest/config/folders/{id}` with `{"type": "sendonly|sendreceive|receiveonly"}`
+- API: `src/api.rs` - `set_folder_type()`, a GET + PUT of `/rest/config/folders/{id}` that sets `type` to `sendonly`, `sendreceive` or `receiveonly`
 - Data: `Folder` struct has `folder_type: String` field (serde renamed from "type")
 - State: `model.ui.folder_type_selection: Option<FolderTypeSelectionState>` with `folder_id`, `folder_label`, `current_type`, `selected_index`
 - Keybinding: `KeyCode::Char('c') if focus_level == 0` opens selection menu (context-aware - 'c' copies path in breadcrumbs)
