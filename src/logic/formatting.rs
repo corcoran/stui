@@ -209,6 +209,23 @@ pub fn device_name_by_short_id<'a>(
     }
 }
 
+/// The longest leading run of `items` that, joined by `separator`, is at most `width` columns
+/// wide. Whole items only; empty when the first doesn't fit.
+pub fn join_fitting(items: &[String], separator: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let mut used = 0;
+    let mut count = 0;
+    for (i, item) in items.iter().enumerate() {
+        let next = used + if i > 0 { separator.width() } else { 0 } + item.width();
+        if next > width {
+            break;
+        }
+        used = next;
+        count = i + 1;
+    }
+    items[..count].join(separator)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,5 +463,29 @@ mod tests {
             ),
         ];
         assert_eq!(device_name_by_short_id(&devices, "3QFSJG3"), None);
+    }
+
+    // ========================================
+    // JOIN FITTING
+    // ========================================
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_join_fitting_keeps_leading_whole_items() {
+        let items = strings(&["aa", "bb", "cc"]);
+        assert_eq!(join_fitting(&items, " · ", 7), "aa · bb");
+        assert_eq!(join_fitting(&items, " · ", 6), "aa");
+        assert_eq!(join_fitting(&items, " · ", 1), "");
+        assert_eq!(join_fitting(&items, " · ", 100), "aa · bb · cc");
+    }
+
+    #[test]
+    fn test_join_fitting_measures_columns() {
+        let items = strings(&["日本", "x"]);
+        assert_eq!(join_fitting(&items, ", ", 4), "日本");
+        assert_eq!(join_fitting(&items, ", ", 7), "日本, x");
     }
 }

@@ -391,11 +391,17 @@ pub fn render_file_info(
         my_device_id,
         icon_renderer,
         image_state_map,
-        vim_mode,
     );
 
     // Render preview column
-    render_preview_column(f, columns[1], state, image_font_size, image_state_map);
+    render_preview_column(
+        f,
+        columns[1],
+        state,
+        image_font_size,
+        image_state_map,
+        vim_mode,
+    );
 }
 
 /// The preview title prefix of the selected saved version; empty on Current.
@@ -454,8 +460,7 @@ fn render_versions_block(f: &mut Frame, area: Rect, state: &FileInfoPopupState) 
                 .borders(Borders::ALL)
                 .padding(Padding::horizontal(1))
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(format!("Versions ({})", versions.entries.len()))
-                .title_bottom("[ ] newer/older"),
+                .title(format!("Versions ({})", versions.entries.len())),
         )
         .style(Style::default().fg(Color::White));
     f.render_widget(paragraph, area);
@@ -470,7 +475,6 @@ fn render_metadata_column(
     my_device_id: Option<&str>,
     icon_renderer: &IconRenderer,
     image_state_map: &mut std::collections::HashMap<String, crate::ImagePreviewState>,
-    vim_mode: bool,
 ) {
     let mut lines = vec![];
     let deleted = state.versions.as_ref().is_some_and(|v| !v.has_current);
@@ -662,13 +666,7 @@ fn render_metadata_column(
                 .borders(Borders::ALL)
                 .padding(Padding::horizontal(1))
                 .border_style(Style::default().fg(Color::Cyan))
-                .title("Metadata")
-                .title_bottom(match (vim_mode, deleted) {
-                    (true, false) => "J/K: next/prev · o: open",
-                    (false, false) => "Shift+↑↓: next/prev · o: open",
-                    (true, true) => "J/K: next/prev",
-                    (false, true) => "Shift+↑↓: next/prev",
-                }),
+                .title("Metadata"),
         )
         .style(Style::default().fg(Color::White))
         .wrap(Wrap { trim: false });
@@ -682,8 +680,13 @@ fn render_preview_column(
     state: &mut FileInfoPopupState,
     image_font_size: Option<(u16, u16)>,
     image_state_map: &mut std::collections::HashMap<String, crate::ImagePreviewState>,
+    vim_mode: bool,
 ) {
     let prefix = version_prefix(state);
+    let actions = preview_actions(state, vim_mode);
+    let bottom = |width: u16| {
+        crate::logic::formatting::join_fitting(&actions, " · ", (width as usize).saturating_sub(2))
+    };
     // Check if this is an image with an image state
     if state.is_image {
         if let Some(image_state) = image_state_map.get(&state.image_key()) {
@@ -696,7 +699,8 @@ fn render_preview_column(
                                 .borders(Borders::ALL)
                                 .padding(Padding::horizontal(1))
                                 .border_style(Style::default().fg(Color::Cyan))
-                                .title(format!("{prefix}Preview")),
+                                .title(format!("{prefix}Preview"))
+                                .title_bottom(bottom(area.width)),
                         )
                         .style(Style::default().fg(Color::Yellow));
                     f.render_widget(paragraph, area);
@@ -718,7 +722,8 @@ fn render_preview_column(
                         let block = Block::default()
                             .borders(Borders::ALL)
                             .border_style(Style::default().fg(Color::Cyan))
-                            .title(title);
+                            .title(title)
+                            .title_bottom(bottom(area.width));
 
                         // Render block first
                         f.render_widget(block, area);
@@ -762,7 +767,7 @@ fn render_preview_column(
                 }
                 ImagePreviewState::Failed { metadata } => {
                     // Show image &metadata as fallback
-                    render_image_metadata(f, area, metadata, &prefix);
+                    render_image_metadata(f, area, metadata, &prefix, &bottom(area.width));
                 }
             }
         } else {
@@ -773,7 +778,8 @@ fn render_preview_column(
                         .borders(Borders::ALL)
                         .padding(Padding::horizontal(1))
                         .border_style(Style::default().fg(Color::Cyan))
-                        .title(format!("{prefix}Preview")),
+                        .title(format!("{prefix}Preview"))
+                        .title_bottom(bottom(area.width)),
                 )
                 .style(Style::default().fg(Color::Yellow));
             f.render_widget(paragraph, area);
@@ -840,7 +846,6 @@ fn render_preview_column(
         // Write the clamped value back to state to prevent offset drift
         state.scroll_offset = clamped_scroll;
 
-        let scroll_keys = "↑↓/j/k, ^d/^u, ^f/^b, gg/G, PgUp/PgDn";
         let gzip = state
             .gzip
             .as_ref()
@@ -850,47 +855,29 @@ fn render_preview_column(
             Some(g) => format!("{g} · {kind}"),
             None => kind,
         };
-        let diff_hint = if offers_diff(state) { ", d: diff" } else { "" };
-        let title = match (view, state.raw_view) {
-            _ if shown_diff(state).is_some() => {
-                let target = if state.versions.as_ref().is_some_and(|v| v.has_current) {
-                    "current"
-                } else {
-                    "newest version"
-                };
-                format!("Diff to {target} (d: contents | {scroll_keys})")
+        let kind = if shown_diff(state).is_some() {
+            None
+        } else if archive.is_some() {
+            Some("Archive".to_string())
+        } else {
+            match (view, state.raw_view) {
+                (Some(v), false) => Some(source(v.label().to_string())),
+                (Some(_), true) => Some(source("Raw".to_string())),
+                (None, _) => gzip.clone(),
             }
-            _ if archive.is_some() => format!("Preview (Archive | {})", scroll_keys),
-            (Some(v), false) => format!(
-                "Preview ({}, r: raw{} | {})",
-                source(v.label().to_string()),
-                diff_hint,
-                scroll_keys
-            ),
-            (Some(v), true) => format!(
-                "Preview ({}, r: {}{} | {})",
-                source("Raw".to_string()),
-                v.rendered_word(),
-                diff_hint,
-                scroll_keys
-            ),
-            (None, _) => match &gzip {
-                Some(g) => format!("Preview ({g}{diff_hint} | {})", scroll_keys),
-                None if diff_hint.is_empty() => format!("Preview ({})", scroll_keys),
-                None => format!("Preview (d: diff | {})", scroll_keys),
-            },
         };
         let too_large = matches!(state.diff, Some(crate::model::VersionDiff::TooLarge))
             && state
                 .versions
                 .as_ref()
                 .is_some_and(|v| v.selected.is_some());
-        let title = if too_large && shown_diff(state).is_none() {
-            format!("{title} · too large to diff")
-        } else {
-            title
-        };
-        let title = format!("{prefix}{title}");
+        let title = preview_title(
+            state,
+            &prefix,
+            kind.as_deref(),
+            too_large && shown_diff(state).is_none(),
+            preview_area.width as usize,
+        );
 
         // Spans patch over this base style, so the art's own colors still win
         let base_style = if is_ansi_art {
@@ -910,7 +897,8 @@ fn render_preview_column(
                     .borders(Borders::ALL)
                     .padding(Padding::horizontal(1))
                     .border_style(Style::default().fg(Color::Cyan).bg(Color::Reset))
-                    .title(title),
+                    .title(title)
+                    .title_bottom(bottom(preview_area.width)),
             );
 
         f.render_widget(paragraph, preview_area);
@@ -938,7 +926,13 @@ fn render_preview_column(
     }
 }
 
-fn render_image_metadata(f: &mut Frame, area: Rect, metadata: &crate::ImageMetadata, prefix: &str) {
+fn render_image_metadata(
+    f: &mut Frame,
+    area: Rect,
+    metadata: &crate::ImageMetadata,
+    prefix: &str,
+    bottom: &str,
+) {
     let mut lines = vec![
         Line::from(Span::styled(
             "Image preview unavailable",
@@ -979,7 +973,8 @@ fn render_image_metadata(f: &mut Frame, area: Rect, metadata: &crate::ImageMetad
                 .borders(Borders::ALL)
                 .padding(Padding::horizontal(1))
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(format!("{prefix}Preview (Metadata Only)")),
+                .title(format!("{prefix}Preview (Metadata Only)"))
+                .title_bottom(bottom.to_string()),
         )
         .style(Style::default().fg(Color::White));
 
@@ -1124,6 +1119,106 @@ pub fn render_rescan_confirmation(f: &mut Frame, folder_label: &str) {
     f.render_widget(paragraph, dialog_area);
 }
 
+const SCROLL_KEY_GROUPS: [&str; 5] = ["↑↓/j/k", "^d/^u", "^f/^b", "gg/G", "PgUp/PgDn"];
+
+/// The text preview's top title: the view and as many scroll-key groups as fit `pane_width`.
+fn preview_title(
+    state: &FileInfoPopupState,
+    prefix: &str,
+    kind: Option<&str>,
+    too_large: bool,
+    pane_width: usize,
+) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let name = if shown_diff(state).is_some() {
+        if state.versions.as_ref().is_some_and(|v| v.has_current) {
+            "Diff to current"
+        } else {
+            "Diff to newest version"
+        }
+    } else {
+        "Preview"
+    };
+    let suffix = if too_large {
+        " · too large to diff"
+    } else {
+        ""
+    };
+    let room = pane_width.saturating_sub(2);
+    // A kind that doesn't fit would be cut off mid-word by the border
+    let plain = format!("{prefix}{name}{suffix}");
+    if kind.is_some_and(|k| format!("{prefix}{name} ({k}){suffix}").width() > room)
+        || format!("{prefix}{name} (){suffix}").width() > room
+    {
+        return plain;
+    }
+    let kind_part = kind.map(|k| format!("{k} | ")).unwrap_or_default();
+    let fixed = format!("{prefix}{name} ({kind_part}){suffix}").width();
+    let groups: Vec<String> = SCROLL_KEY_GROUPS.iter().map(|g| g.to_string()).collect();
+    let scroll = crate::logic::formatting::join_fitting(&groups, ", ", room.saturating_sub(fixed));
+    let parts = match (kind, scroll.is_empty()) {
+        (Some(k), false) => format!("{k} | {scroll}"),
+        (Some(k), true) => k.to_string(),
+        (None, false) => scroll,
+        (None, true) => String::new(),
+    };
+    if parts.is_empty() {
+        format!("{prefix}{name}{suffix}")
+    } else {
+        format!("{prefix}{name} ({parts}){suffix}")
+    }
+}
+
+/// The keys that act on the previewed file now, in the order the bottom border lists them.
+fn preview_actions(state: &FileInfoPopupState, vim_mode: bool) -> Vec<String> {
+    let mut actions = Vec::new();
+    if let Some(versions) = &state.versions
+        && versions.entries.len() + usize::from(versions.has_current) >= 2
+    {
+        actions.push("[/]: newer/older".to_string());
+    }
+    if shown_diff(state).is_some() {
+        actions.push("d: contents".to_string());
+    } else if offers_diff(state) {
+        actions.push("d: diff".to_string());
+    }
+    if !state.is_image
+        && state.file_content.is_ok()
+        && state.archive.is_none()
+        && shown_diff(state).is_none()
+        && let Some(view) = crate::logic::file::rendered_view(state.view_path())
+    {
+        actions.push(if state.raw_view {
+            format!("r: {}", view.rendered_word())
+        } else {
+            "r: raw".to_string()
+        });
+    }
+    if state
+        .versions
+        .as_ref()
+        .is_some_and(|v| v.selected.is_some())
+    {
+        actions.push("R: restore".to_string());
+    }
+    if state
+        .versions
+        .as_ref()
+        .is_none_or(|v| v.has_current && v.selected.is_none())
+    {
+        actions.push("o: open".to_string());
+    }
+    actions.push(
+        if vim_mode {
+            "J/K: next/prev file"
+        } else {
+            "Shift+↑↓: next/prev file"
+        }
+        .to_string(),
+    );
+    actions
+}
+
 /// The diff rows drawn in place of the contents: a version is selected, `d` has not switched
 /// to the contents and the diff is text.
 fn shown_diff(state: &FileInfoPopupState) -> Option<&[crate::logic::diff::DiffRow]> {
@@ -1250,7 +1345,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut images = std::collections::HashMap::new();
         terminal
-            .draw(|f| render_preview_column(f, f.area(), state, None, &mut images))
+            .draw(|f| render_preview_column(f, f.area(), state, None, &mut images, false))
             .unwrap();
         let buf = terminal.backend().buffer().clone();
         (0..buf.area.height)
@@ -1378,11 +1473,8 @@ mod tests {
     fn test_gzip_json_preview_is_formatted() {
         let mut state = gzipped("config.json.gz", r#"{"a":1}"#, false, false);
         let rows = render_rows(&mut state, 120, 8);
-        assert!(
-            rows[0].contains("Preview (gzip · JSON, r: raw |"),
-            "{}",
-            rows[0]
-        );
+        assert!(rows[0].contains("Preview (gzip · JSON |"), "{}", rows[0]);
+        assert!(rows[7].contains("r: raw"), "{}", rows[7]);
         assert!(rows.iter().any(|r| r.contains(r#""a": 1"#)), "{:#?}", rows);
     }
 
@@ -1391,18 +1483,15 @@ mod tests {
         let mut state = gzipped("config.json.gz", r#"{"a":1}"#, false, false);
         state.raw_view = true;
         let rows = render_rows(&mut state, 120, 8);
-        assert!(
-            rows[0].contains("Preview (gzip · Raw, r: formatted |"),
-            "{}",
-            rows[0]
-        );
+        assert!(rows[0].contains("Preview (gzip · Raw |"), "{}", rows[0]);
+        assert!(rows[7].contains("r: formatted"), "{}", rows[7]);
     }
 
     #[test]
     fn test_gzip_text_preview_title() {
         let mut state = gzipped("syslog.1.gz", "boot ok", false, false);
         let rows = render_rows(&mut state, 120, 8);
-        assert!(rows[0].contains("Preview (gzip |"), "{}", rows[0]);
+        assert!(rows[0].contains("Preview (gzip | ↑↓/j/k"), "{}", rows[0]);
         assert!(rows[1].contains("boot ok"), "{:#?}", rows);
     }
 
@@ -1422,7 +1511,7 @@ mod tests {
         let mut state = popup("snap.tar.gz", "", false);
         state.archive = Some(listing());
         let rows = render_rows(&mut state, 120, 8);
-        assert!(rows[0].contains("Preview (Archive |"), "{}", rows[0]);
+        assert!(rows[0].contains("Preview (Archive | ↑↓/j/k"), "{}", rows[0]);
         assert!(rows[1].contains("tar.gz · 1 file · 12 B"), "{:#?}", rows);
         assert!(
             rows[3].contains("2026-10-02 12:01") && rows[3].contains("notes.txt"),
@@ -1438,7 +1527,7 @@ mod tests {
         long.entries[0].path = format!("{}END", "d/".repeat(30));
         state.archive = Some(long);
         let rows = render_rows(&mut state, 50, 12);
-        assert!(rows[0].contains("Preview (Archive |"), "{}", rows[0]);
+        assert!(rows[0].contains("Preview (Archive | ↑↓/j/k"), "{}", rows[0]);
         assert!(rows[1].contains("tar.gz · 1 file · 12 B"), "{:#?}", rows);
         assert!(rows.iter().any(|r| r.contains("END")), "{:#?}", rows);
     }
@@ -1476,17 +1565,28 @@ mod tests {
     }
 
     #[test]
-    fn test_markdown_preview_title_names_raw_toggle() {
+    fn test_markdown_preview_bottom_border_names_raw_toggle() {
         let mut rendered = popup("README.md", "text", false);
-        assert!(render_rows(&mut rendered, 120, 8)[0].contains("r: raw"));
+        let rows = render_rows(&mut rendered, 120, 8);
+        assert!(rows[7].contains("r: raw"), "{}", rows[7]);
+        assert!(!rows[0].contains("r: "), "{}", rows[0]);
         let mut raw = popup("README.md", "text", true);
-        assert!(render_rows(&mut raw, 120, 8)[0].contains("r: rendered"));
+        let rows = render_rows(&mut raw, 120, 8);
+        assert!(rows[7].contains("r: rendered"), "{}", rows[7]);
+        assert!(rows[0].contains("Preview (Raw |"), "{}", rows[0]);
     }
 
     #[test]
-    fn test_plain_preview_title_has_no_raw_toggle() {
+    fn test_plain_preview_has_no_raw_toggle() {
         let mut state = popup("notes.txt", "text", false);
-        assert!(!render_rows(&mut state, 120, 8)[0].contains("r: "));
+        let rows = render_rows(&mut state, 120, 8);
+        assert!(!rows[0].contains("r: "), "{}", rows[0]);
+        assert!(!rows[7].contains("r: "), "{}", rows[7]);
+        assert!(
+            rows[0].contains("Preview (↑↓/j/k, ^d/^u, ^f/^b, gg/G, PgUp/PgDn)"),
+            "{}",
+            rows[0]
+        );
     }
 
     #[test]
@@ -1537,20 +1637,28 @@ mod tests {
     fn test_file_info_names_shift_arrows_without_vim_mode() {
         let mut text = popup("notes.txt", "text", false);
         let rows = render_popup_rows(&mut text, false, 120, 30);
-        assert!(shows(&rows, "Shift+↑↓: next/prev · o: open"), "{:?}", rows);
+        assert!(
+            shows(&rows, "o: open · Shift+↑↓: next/prev file"),
+            "{:?}",
+            rows
+        );
         assert!(!shows(&rows, "J/K"));
 
         let mut image = popup("cat.jpg", "", false);
         image.is_image = true;
         let rows = render_popup_rows(&mut image, false, 120, 30);
-        assert!(shows(&rows, "Shift+↑↓: next/prev · o: open"), "{:?}", rows);
+        assert!(
+            shows(&rows, "o: open · Shift+↑↓: next/prev file"),
+            "{:?}",
+            rows
+        );
     }
 
     #[test]
     fn test_file_info_names_jk_in_vim_mode() {
         let mut text = popup("notes.txt", "text", false);
         let rows = render_popup_rows(&mut text, true, 120, 30);
-        assert!(shows(&rows, "J/K: next/prev · o: open"), "{:?}", rows);
+        assert!(shows(&rows, "o: open · J/K: next/prev file"), "{:?}", rows);
     }
 
     // ========================================
@@ -1725,7 +1833,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
         let mut images = std::collections::HashMap::new();
         terminal
-            .draw(|f| render_preview_column(f, f.area(), state, None, &mut images))
+            .draw(|f| render_preview_column(f, f.area(), state, None, &mut images, false))
             .unwrap();
         terminal.backend().buffer()[(x, y)].style()
     }
@@ -1853,7 +1961,7 @@ mod tests {
         state.art = Some(art_style(100));
         let rows = render_rows(&mut state, 40, 8); // 6 visible rows, 3 art rows
         assert!(
-            !rows[1..].iter().any(|r| r.contains('↓')),
+            !rows[1..rows.len() - 1].iter().any(|r| r.contains('↓')),
             "no scrollbar: {:#?}",
             rows
         );
@@ -1881,7 +1989,8 @@ mod tests {
     fn test_json_preview_is_formatted_with_title() {
         let mut state = popup("config.json", r#"{"a":1}"#, false);
         let rows = render_rows(&mut state, 120, 8);
-        assert!(rows[0].contains("Preview (JSON, r: raw"), "{}", rows[0]);
+        assert!(rows[0].contains("Preview (JSON | ↑↓/j/k"), "{}", rows[0]);
+        assert!(rows[7].contains("r: raw"), "{}", rows[7]);
         assert!(rows[2].contains("\"a\": 1"), "{:#?}", rows);
     }
 
@@ -1889,11 +1998,8 @@ mod tests {
     fn test_json_raw_view_shows_source() {
         let mut state = popup("config.json", r#"{"a":1}"#, true);
         let rows = render_rows(&mut state, 120, 8);
-        assert!(
-            rows[0].contains("Preview (Raw, r: formatted"),
-            "{}",
-            rows[0]
-        );
+        assert!(rows[0].contains("Preview (Raw | ↑↓/j/k"), "{}", rows[0]);
+        assert!(rows[7].contains("r: formatted"), "{}", rows[7]);
         assert!(rows[1].contains(r#"{"a":1}"#), "{:#?}", rows);
     }
 
@@ -1901,7 +2007,8 @@ mod tests {
     fn test_csv_preview_is_a_table() {
         let mut state = popup("people.csv", "name,age\nAda,36\n", false);
         let rows = render_rows(&mut state, 120, 8);
-        assert!(rows[0].contains("Preview (CSV, r: raw"), "{}", rows[0]);
+        assert!(rows[0].contains("Preview (CSV | ↑↓/j/k"), "{}", rows[0]);
+        assert!(rows[7].contains("r: raw"), "{}", rows[7]);
         assert!(rows[1].contains("name │ age"), "{:#?}", rows);
     }
 
@@ -1934,6 +2041,7 @@ mod tests {
         state.file_content = Err("missing".to_string());
         let rows = render_rows(&mut state, 120, 8);
         assert!(!rows[0].contains("r: "), "{}", rows[0]);
+        assert!(!rows[7].contains("r: "), "{}", rows[7]);
     }
 
     // ========================================
@@ -1976,7 +2084,7 @@ mod tests {
         let text = render_popup_rows(&mut state, false, 120, 40).join("\n");
         assert!(text.contains("Versions (2)"));
         assert!(text.contains("Current"));
-        assert!(text.contains("[ ] newer/older"));
+        assert!(text.contains("[/]: newer/older"));
         let first = listed(&state.versions.as_ref().unwrap().entries[0].version_time);
         assert!(text.contains(&format!("▸ {first}")), "{text}");
     }
@@ -1999,15 +2107,18 @@ mod tests {
             assert!(text.contains("Deleted; only saved versions"), "{text}");
             assert!(!text.contains("API details not available"), "{text}");
             assert!(!text.contains("o: open"), "{text}");
-            assert!(text.contains("next/prev"), "{text}");
+            assert!(text.contains("next/prev file"), "{text}");
         }
     }
 
     #[test]
-    fn test_live_file_hint_keeps_open() {
-        let mut state = with_versions(2, Some(0), false);
+    fn test_live_file_hint_keeps_open_on_current_only() {
+        let mut state = with_versions(2, None, false);
         let text = render_popup_rows(&mut state, false, 120, 40).join("\n");
         assert!(text.contains("o: open"), "{text}");
+        let mut state = with_versions(2, Some(0), false);
+        let text = render_popup_rows(&mut state, false, 120, 40).join("\n");
+        assert!(!text.contains("o: open"), "{text}");
     }
 
     #[test]
@@ -2086,37 +2197,37 @@ mod tests {
         let rows = render_popup_rows(&mut state, false, 200, 30);
         let text = rows.join("\n");
         let prefix = version_prefix(&state);
-        let title = format!(
-            "{prefix}Diff to current (d: contents | ↑↓/j/k, ^d/^u, ^f/^b, gg/G, PgUp/PgDn)"
-        );
+        let title = format!("{prefix}Diff to current (↑↓/j/k, ^d/^u, ^f/^b, gg/G, PgUp/PgDn)");
         assert!(text.contains(&title), "{text}");
+        assert!(
+            rows[rows.len() - 3].contains("d: contents · R: restore"),
+            "{text}"
+        );
         assert!(text.contains("-old line"), "{text}");
         assert!(text.contains("+new line"), "{text}");
         assert!(text.contains("@@ -1,1 +1,1 @@"), "{text}");
     }
 
     #[test]
-    fn test_contents_title_offers_diff() {
+    fn test_contents_offers_diff_on_the_bottom_border() {
+        let bottom = |state: &mut FileInfoPopupState| {
+            let rows = render_popup_rows(state, false, 200, 30);
+            rows[rows.len() - 3].clone()
+        };
         let mut state = diffed("a.md", some_rows(), false);
         state.file_content = Ok("# Title".to_string());
         let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
-        assert!(
-            text.contains("Preview (Markdown, r: raw, d: diff | "),
-            "{text}"
-        );
+        assert!(text.contains("Preview (Markdown | "), "{text}");
+        assert!(!text.contains("Preview (Markdown, "), "{text}");
+        assert!(bottom(&mut state).contains("d: diff · r: raw · R: restore"));
 
         let mut state = diffed("a.md", some_rows(), false);
         state.file_content = Ok("# Title".to_string());
         state.raw_view = true;
-        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
-        assert!(
-            text.contains("Preview (Raw, r: rendered, d: diff | "),
-            "{text}"
-        );
+        assert!(bottom(&mut state).contains("d: diff · r: rendered"));
 
         let mut state = diffed("a.txt", some_rows(), false);
-        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
-        assert!(text.contains("Preview (d: diff | "), "{text}");
+        assert!(bottom(&mut state).contains("d: diff · R: restore"));
     }
 
     #[test]
@@ -2153,18 +2264,17 @@ mod tests {
     fn test_deleted_diff_title_says_newest() {
         let mut state = diffed("a.txt", some_rows(), true);
         state.versions.as_mut().unwrap().has_current = false;
-        let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
-        assert!(
-            text.contains("Diff to newest version (d: contents | "),
-            "{text}"
-        );
+        let rows = render_popup_rows(&mut state, false, 200, 30);
+        let text = rows.join("\n");
+        assert!(text.contains("Diff to newest version (↑↓/j/k"), "{text}");
+        assert!(rows[rows.len() - 3].contains("d: contents"), "{text}");
     }
 
     #[test]
     fn test_too_large_title_suffix() {
         let mut state = diffed("a.txt", crate::model::VersionDiff::TooLarge, true);
         let text = render_popup_rows(&mut state, false, 200, 30).join("\n");
-        assert!(text.contains(" · too large to diff"), "{text}");
+        assert!(text.contains("PgUp/PgDn) · too large to diff"), "{text}");
         assert!(text.contains("hello"), "{text}");
     }
 
@@ -2217,6 +2327,256 @@ mod tests {
             .collect();
         assert!(text.contains("Version 1 of 2 · saved"), "{text}");
         assert!(text.contains("Metadata Only"));
+        assert!(text.contains("[/]: newer/older · R: restore"), "{text}");
+    }
+
+    // ========================================
+    // PREVIEW ACTIONS
+    // ========================================
+
+    fn strs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn versioned(path: &str, entries: usize, selected: Option<usize>) -> FileInfoPopupState {
+        let mut state = with_versions(entries, selected, false);
+        state.file_path = path.to_string();
+        state
+    }
+
+    #[test]
+    fn test_actions_of_a_plain_file() {
+        let state = popup("notes.txt", "text", false);
+        assert_eq!(
+            preview_actions(&state, false),
+            strs(&["o: open", "Shift+↑↓: next/prev file"])
+        );
+        assert_eq!(
+            preview_actions(&state, true),
+            strs(&["o: open", "J/K: next/prev file"])
+        );
+    }
+
+    #[test]
+    fn test_actions_of_a_rendered_file_on_current() {
+        let state = versioned("a.md", 1, None);
+        assert_eq!(
+            preview_actions(&state, false),
+            strs(&[
+                "[/]: newer/older",
+                "r: raw",
+                "o: open",
+                "Shift+↑↓: next/prev file"
+            ])
+        );
+        let mut raw = versioned("a.md", 1, None);
+        raw.raw_view = true;
+        assert!(preview_actions(&raw, false).contains(&"r: rendered".to_string()));
+        let mut json = versioned("a.json", 1, None);
+        json.raw_view = true;
+        assert!(preview_actions(&json, false).contains(&"r: formatted".to_string()));
+    }
+
+    #[test]
+    fn test_actions_with_a_diff_shown() {
+        let state = diffed("a.txt", some_rows(), true);
+        assert_eq!(
+            preview_actions(&state, false),
+            strs(&[
+                "[/]: newer/older",
+                "d: contents",
+                "R: restore",
+                "Shift+↑↓: next/prev file"
+            ])
+        );
+    }
+
+    #[test]
+    fn test_actions_of_a_version_showing_contents() {
+        let state = diffed("a.md", some_rows(), false);
+        assert_eq!(
+            preview_actions(&state, false),
+            strs(&[
+                "[/]: newer/older",
+                "d: diff",
+                "r: raw",
+                "R: restore",
+                "Shift+↑↓: next/prev file"
+            ])
+        );
+    }
+
+    #[test]
+    fn test_actions_of_a_deleted_file() {
+        let mut state = diffed("a.txt", crate::model::VersionDiff::NoTarget, true);
+        let versions = state.versions.as_mut().unwrap();
+        versions.entries.truncate(1);
+        versions.has_current = false;
+        assert_eq!(
+            preview_actions(&state, false),
+            strs(&["R: restore", "Shift+↑↓: next/prev file"])
+        );
+    }
+
+    #[test]
+    fn test_actions_of_an_archive_have_no_raw_toggle() {
+        let mut state = versioned("data.csv", 1, None);
+        state.archive = Some(listing());
+        assert!(
+            !preview_actions(&state, false)
+                .iter()
+                .any(|a| a.starts_with("r:"))
+        );
+    }
+
+    #[test]
+    fn test_actions_of_an_image_on_current() {
+        let mut state = versioned("cat.jpg", 1, None);
+        state.is_image = true;
+        assert_eq!(
+            preview_actions(&state, false),
+            strs(&["[/]: newer/older", "o: open", "Shift+↑↓: next/prev file"])
+        );
+    }
+
+    // ========================================
+    // PREVIEW BORDERS
+    // ========================================
+
+    fn border(rows: &[String], y: usize, from: usize, to: usize) -> String {
+        rows[y].chars().skip(from).take(to - from).collect()
+    }
+
+    #[test]
+    fn test_preview_borders_split_view_and_actions() {
+        let mut state = versioned("a.md", 1, None);
+        let rows = render_popup_rows(&mut state, false, 200, 30);
+        let top = border(&rows, 1, 0, 200);
+        assert!(
+            top.contains("Preview (Markdown | ↑↓/j/k, ^d/^u, ^f/^b, gg/G, PgUp/PgDn)"),
+            "{top}"
+        );
+        assert!(!top.contains("r: raw"), "{top}");
+        let bottom = border(&rows, rows.len() - 3, 0, 200);
+        assert!(
+            bottom.contains("r: raw · o: open · Shift+↑↓: next/prev file"),
+            "{bottom}"
+        );
+        let metadata = border(&rows, rows.len() - 3, 0, 35);
+        assert!(!metadata.contains("next/prev"), "{metadata}");
+        assert!(!metadata.contains("newer/older"), "{metadata}");
+    }
+
+    #[test]
+    fn test_narrow_borders_keep_whole_groups_and_items() {
+        use unicode_width::UnicodeWidthStr;
+        let mut state = diffed("a.md", some_rows(), false);
+        state.versions.as_mut().unwrap().trash_can = true;
+        state.file_content = Ok("# Title".to_string());
+        let actions = preview_actions(&state, false);
+        let prefix = version_prefix(&state);
+        let (mut checked, mut most, mut fewest) = (0, 0, usize::MAX);
+        for width in (60..=200).step_by(5) {
+            let rows = render_popup_rows(&mut state, false, width, 20);
+            let top = rows.iter().find(|r| r.contains(&prefix[..9])).unwrap();
+            let start = top.rfind('┌').unwrap();
+            let end = top.rfind('┐').unwrap();
+            let pane: String = top[start + '┌'.len_utf8()..end].to_string();
+            let inner = pane.width();
+            let title = pane.trim_end_matches('─');
+            if format!("{prefix}Preview").width() <= inner {
+                assert!(
+                    title.ends_with(')') || title.ends_with("Preview"),
+                    "{title:?} at {width}"
+                );
+            }
+            let groups: Vec<&str> = title
+                .rsplit_once(" | ")
+                .map(|(_, tail)| tail.trim_end_matches(')'))
+                .or_else(|| title.split_once("(").map(|(_, t)| t.trim_end_matches(')')))
+                .filter(|t| t.contains('/'))
+                .map(|t| t.split(", ").collect())
+                .unwrap_or_default();
+            for group in &groups {
+                assert!(SCROLL_KEY_GROUPS.contains(group), "{group:?} in {title:?}");
+            }
+            checked += groups.len();
+            most = most.max(groups.len());
+            if !groups.is_empty() {
+                fewest = fewest.min(groups.len());
+            }
+
+            let bottom = rows.iter().rev().find(|r| r.contains('┘')).unwrap();
+            let text = bottom.rsplit_once('└').unwrap().1;
+            let text = text.split('┘').next().unwrap().trim_matches('─');
+            let whole = (1..=actions.len()).any(|n| actions[..n].join(" · ") == text);
+            assert!(whole || text.is_empty(), "{text:?} at {width}");
+            if actions[0].width() <= inner - 2 {
+                assert!(!text.is_empty(), "no actions at {width}: {bottom}");
+            }
+        }
+        assert!(checked > 0, "no width reached a scroll-key group");
+        assert!(
+            most == SCROLL_KEY_GROUPS.len(),
+            "no width shows every group"
+        );
+        assert!(fewest < SCROLL_KEY_GROUPS.len(), "no width drops a group");
+    }
+
+    #[test]
+    fn test_title_without_room_for_the_view_drops_it() {
+        let state = diffed("a.md", some_rows(), false);
+        let prefix = version_prefix(&state);
+        let name_only = format!("{prefix}Preview");
+        let width = name_only.chars().count() + 2 + 5;
+        let title = preview_title(&state, &prefix, Some("Markdown"), false, width);
+        assert_eq!(title, name_only);
+        let title = preview_title(&state, &prefix, Some("Markdown"), true, width + 100);
+        assert!(title.ends_with(" · too large to diff"), "{title}");
+        let title = preview_title(&state, &prefix, Some("Markdown"), false, width + 14);
+        assert_eq!(title, format!("{prefix}Preview (Markdown)"));
+    }
+
+    #[test]
+    fn test_actions_follow_a_gzipped_files_inner_name() {
+        let mut state = gzipped("config.json.gz", r#"{"a":1}"#, false, false);
+        assert_eq!(
+            preview_actions(&state, false),
+            strs(&["r: raw", "o: open", "Shift+↑↓: next/prev file"])
+        );
+        state.raw_view = true;
+        assert!(preview_actions(&state, false).contains(&"r: formatted".to_string()));
+    }
+
+    #[test]
+    fn test_metadata_border_has_no_actions() {
+        let metadata_bottom = |state: &mut FileInfoPopupState| {
+            let rows = render_popup_rows(state, false, 160, 40);
+            let idx = rows.iter().position(|r| r.contains("Metadata")).unwrap();
+            let left = |r: &String| r.chars().take(40).collect::<String>();
+            // Metadata block: from its title row to its first bottom border
+            let end = (idx..rows.len())
+                .find(|&i| left(&rows[i]).contains('└'))
+                .unwrap();
+            rows[idx..=end]
+                .iter()
+                .map(left)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut plain = popup("a.txt", "text", false);
+        let text = metadata_bottom(&mut plain);
+        assert!(
+            !text.contains("next/prev") && !text.contains("open"),
+            "{text}"
+        );
+        let mut deleted = diffed("a.txt", crate::model::VersionDiff::NoTarget, true);
+        deleted.versions.as_mut().unwrap().has_current = false;
+        let text = metadata_bottom(&mut deleted);
+        assert!(
+            !text.contains("next/prev") && !text.contains("newer"),
+            "{text}"
+        );
     }
 
     // ========================================
