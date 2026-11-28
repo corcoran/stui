@@ -42,6 +42,7 @@ mod handlers;
 mod logic;
 mod model;
 mod services;
+mod terminal_query;
 #[cfg(test)]
 mod test_http;
 #[cfg(test)]
@@ -365,6 +366,31 @@ impl App {
 
         // Initialize image preview protocol picker
         let (image_picker, image_font_size) = if config.image_preview_enabled {
+            let setting = config.image_protocol.to_lowercase();
+            let env = |name: &str| std::env::var(name).ok();
+            let asks = matches!(setting.as_str(), "auto" | "iterm2");
+            // Asked before ratatui-image's query: its reader thread restores the terminal mode
+            // only after that query returns. The name is asked in-band, so it arrives over SSH.
+            let terminal = if asks {
+                let reply = terminal_query::ask("\x1b[>q\x1b[c", terminal_query::ANSWER_TIMEOUT);
+                let text = logic::platform::xtversion_text(&reply);
+                log_debug(&format!("Image preview: terminal says {:?}", text));
+                text.as_deref().map(logic::platform::terminal_name)
+            } else {
+                None
+            };
+            let iterm2_cell = if asks && logic::platform::is_iterm2(terminal, env) {
+                let reply = terminal_query::ask(
+                    "\x1b]1337;ReportCellSize\x07\x1b[c",
+                    terminal_query::ANSWER_TIMEOUT,
+                );
+                let cell = logic::platform::iterm2_cell_pixels(&reply);
+                log_debug(&format!("Image preview: iTerm2 cell {:?}", cell));
+                cell
+            } else {
+                None
+            };
+
             // Get picker with terminal dimensions
             let mut picker = match ratatui_image::picker::Picker::from_query_stdio() {
                 Ok(p) => p,
@@ -374,23 +400,16 @@ impl App {
                 }
             };
 
-            // Store font size for centering calculations
-            let font_size = picker.font_size();
-            let font_size = (font_size.width, font_size.height);
-            log_debug(&format!("Image font size: {}x{}", font_size.0, font_size.1));
-
             // Apply protocol from config
-            match config.image_protocol.to_lowercase().as_str() {
+            match setting.as_str() {
                 "auto" => {
                     if let Some(proto) =
-                        logic::platform::protocol_override(picker.protocol_type(), |name| {
-                            std::env::var(name).ok()
-                        })
+                        logic::platform::auto_protocol(picker.protocol_type(), terminal, env)
                     {
                         picker.set_protocol_type(proto);
                         log_debug(&format!(
-                            "Image preview: Using {:?} protocol (Konsole or kitty)",
-                            proto
+                            "Image preview: Using {:?} protocol for {:?}",
+                            proto, terminal
                         ));
                     } else {
                         log_debug(&format!(
@@ -423,6 +442,22 @@ impl App {
                     ));
                 }
             }
+
+            if picker.protocol_type() == ratatui_image::picker::ProtocolType::Iterm2
+                && let Some((width, height)) = iterm2_cell
+            {
+                #[allow(deprecated)]
+                let mut sized = ratatui_image::picker::Picker::from_fontsize(
+                    ratatui_image::FontSize::new(width, height),
+                );
+                sized.set_protocol_type(ratatui_image::picker::ProtocolType::Iterm2);
+                picker = sized;
+            }
+
+            // Store font size for centering calculations
+            let font_size = picker.font_size();
+            let font_size = (font_size.width, font_size.height);
+            log_debug(&format!("Image font size: {}x{}", font_size.0, font_size.1));
 
             (Some(picker), Some(font_size))
         } else {

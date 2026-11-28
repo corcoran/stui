@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 🐛 Bug Fixes
 
 - Pausing, resuming, changing a folder's type or moving it to a group no longer resets the folder's other settings (rescan interval, file watcher, minimum free disk, max conflicts) on Syncthing 1.29.6 through 2.1.1
+- With `image_protocol: auto`, iTerm2 gets its own image protocol, locally and over SSH. stui asks the terminal for its name, so it no longer depends on environment variables that SSH doesn't pass on. Over SSH, iTerm2 used to get Sixel or block images. WezTerm and kitty are recognized by name too
+- Image previews in iTerm2 fill the preview on Retina screens instead of showing at half size. stui asks iTerm2 for its real cell size in pixels
 
 ---
 

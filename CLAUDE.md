@@ -401,7 +401,7 @@ Display visual indicators for file/folder states following `<file|dir><status>` 
   - **Open**: `o` opens the previewed file like `o` in the file list; the preview reloads after an editor returns
   - **ANSI art files**: Detected by extension (`.ans`/`.asc`/`.nfo`/`.diz`; an `.nfo`/`.diz` that is valid UTF-8 with a multi-byte character or starts with `<` is plain text), a character-art SAUCE record or content; CP437 or ISO-8859-1 (Amiga), drawn at the SAUCE canvas width (80 without one) and cut off at the pane edge, never wrapped; SGR colors in the CGA palette on black
   - **UTF-16 text**: BOM or BOM-less UTF-16 decodes as text
-  - **Image files**: Terminal rendering (Kitty/iTerm2/Sixel/Halfblocks), non-blocking load
+  - **Image files**: Terminal rendering (Kitty/iTerm2/Sixel/Halfblocks), non-blocking load. With `image_protocol` `auto` or `iterm2`, startup asks the terminal its name with XTVERSION (`terminal_query::ask`, in-band, so it works over SSH where `TERM_PROGRAM`/`LC_TERMINAL` are missing), and iTerm2 (`logic::platform::is_iterm2`) also for its `ReportCellSize`. Both run before ratatui-image's query, whose reader thread restores the terminal mode only after that query returns. For `auto`, `logic::platform::auto_protocol` gives iTerm2 and WezTerm iTerm2's protocol and kitty Kitty's, and otherwise keeps ratatui-image's detection and `protocol_override`. With iTerm2's protocol the picker uses iTerm2's cell size in pixels (points × Retina scale, rounded down): ratatui-image measures points, so images would show at half size on a Retina screen. Under tmux, tmux answers XTVERSION, so iTerm2 keeps the measured size
   - **Binary files**: Extracted text or metadata
 - `c`: **Context-aware action**:
   - **Folder view** (focus_level == 0): Change folder type (Send Only, Send & Receive, Receive Only) with selection menu
@@ -497,7 +497,7 @@ CLI flags: `--debug`, `--vim`, `--config <path>`
 - `src/model/` - Pure state (Elm): syncthing, navigation, ui, performance, types
 - `src/logic/` - Pure business logic (16 modules): file, folder, folder_card, formatting, ignore, layout, navigation, path, performance, platform, search, sorting, sync_states, ui, errors
 - `src/ui/` - Rendering (13 modules): render, folder_list (card-based), breadcrumb, dialogs, icons, legend, search, status_bar (activity feed), system_bar, toast, layout
-- `src/api.rs`, `src/cache.rs`, `src/config.rs`, `src/utils.rs` - Core utilities
+- `src/api.rs`, `src/cache.rs`, `src/config.rs`, `src/utils.rs` - Core utilities; `src/terminal_query.rs` asks the terminal questions at startup (XTVERSION, iTerm2's cell size)
 
 **Key patterns:** App initialization loads folders, spawns services. Main event loop (~line 909) processes API responses, keyboard, cache events. Keyboard handler has confirmation dialogs first.
 
