@@ -1294,7 +1294,8 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 app.model.ui.search_query.push(c);
 
                 // When query reaches 2 characters, trigger recursive prefetch
-                if app.model.ui.search_query.len() == 2
+                if app.model.ui.search_query.chars().count()
+                    == crate::logic::search::MIN_QUERY_CHARS
                     && let Some(level) = app
                         .model
                         .navigation

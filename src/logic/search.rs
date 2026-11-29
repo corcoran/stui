@@ -5,6 +5,9 @@
 
 use crate::api::BrowseItem;
 
+/// Characters a query needs before it filters or starts the recursive prefetch
+pub const MIN_QUERY_CHARS: usize = 2;
+
 /// Match a search query against a file path using wildcard patterns
 ///
 /// # Pattern Rules

@@ -117,7 +117,7 @@ impl App {
             }
 
             // Minimum 2 characters required for search
-            if query.len() < 2 {
+            if query.chars().count() < logic::search::MIN_QUERY_CHARS {
                 return;
             }
 
@@ -1046,12 +1046,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_one_multibyte_character_does_not_filter() {
+        let (mut app, _rx) = browsing_media();
+
+        search_for(&mut app, "é").await;
+
+        assert_eq!(shown(&app, 0), vec!["movies", "music", "notes.txt"]);
+    }
+
+    #[tokio::test]
     async fn test_second_character_prefetches_subdirectories() {
         let (mut app, mut rx) = browsing_media();
 
         search_for(&mut app, "j").await;
         assert!(prefetched(&mut rx).is_empty());
         press(&mut app, KeyCode::Char('e')).await;
+
+        assert_eq!(prefetched(&mut rx), vec!["movies/", "music/"]);
+    }
+
+    #[tokio::test]
+    async fn test_second_multibyte_character_prefetches_subdirectories() {
+        let (mut app, mut rx) = browsing_media();
+
+        search_for(&mut app, "cé").await;
 
         assert_eq!(prefetched(&mut rx), vec!["movies/", "music/"]);
     }

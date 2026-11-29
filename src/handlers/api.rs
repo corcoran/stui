@@ -337,7 +337,9 @@ pub fn handle_api_response(app: &mut App, response: ApiResponse) {
                 ));
 
                 // Continue prefetch if search is active (>= 2 chars)
-                if !app.model.ui.search_query.is_empty() && app.model.ui.search_query.len() >= 2 {
+                if app.model.ui.search_query.chars().count()
+                    >= crate::logic::search::MIN_QUERY_CHARS
+                {
                     crate::log_debug(&format!(
                         "DEBUG [BrowseResult]: Continuing prefetch from '{:?}'",
                         prefix

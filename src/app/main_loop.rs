@@ -76,7 +76,7 @@ impl App {
         self.fetch_selected_item_sync_state();
         self.batch_fetch_visible_sync_states(5);
         // Prefetched listings can add matches after the query was typed
-        if self.model.ui.search_query.len() >= 2
+        if self.model.ui.search_query.chars().count() >= crate::logic::search::MIN_QUERY_CHARS
             && now.saturating_duration_since(self.model.performance.last_search_filter_update)
                 >= SEARCH_REAPPLY_INTERVAL
         {
