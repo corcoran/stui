@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [0.16.1] - 2026-11-29
+
 ### 🐛 Bug Fixes
 
 - After Syncthing restarts, stui keeps receiving its events. It used to get none until Syncthing's new event numbers passed the old ones, which could take hours, so sync icons, the activity line and file states stopped updating
