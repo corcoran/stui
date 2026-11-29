@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### ✨ New Features
+
+- **Homebrew**: Install on macOS and Linux with `brew install corcoran/tap/stui`
+
 ---
 
 ## [0.16.1] - 2026-11-29
