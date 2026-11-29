@@ -63,11 +63,11 @@ wait_for_github_actions() {
     sleep 3
 
     # Poll for workflow status
-    local max_attempts=60  # 5 minutes (60 * 5 seconds)
-    local attempt=0
-    local found_workflow=false
+    local wait_minutes="${RELEASE_WAIT_MINUTES:-15}"
+    local start=$SECONDS
+    local deadline=$((start + wait_minutes * 60))
 
-    while [ $attempt -lt $max_attempts ]; do
+    while [ $SECONDS -lt $deadline ]; do
         # Get workflow runs for this commit (don't exit on error due to set -e)
         local status
         status=$(gh run list --repo "$repo" --commit "$commit_sha" --json status,conclusion,name --jq '.[0] | {status: .status, conclusion: .conclusion, name: .name}' 2>/dev/null) || true
@@ -80,7 +80,7 @@ wait_for_github_actions() {
             workflow_name=$(echo "$status" | jq -r '.name // empty')
 
             if [ -z "$workflow_status" ] || [ "$workflow_status" = "null" ]; then
-                echo -ne "\rWaiting for workflow to start... ($((attempt * 5))s)  "
+                echo -ne "\rWaiting for workflow to start... ($((SECONDS - start))s)  "
             elif [ "$workflow_status" = "completed" ]; then
                 conclusion=$(echo "$status" | jq -r '.conclusion')
                 echo ""  # New line after the waiting message
@@ -94,26 +94,20 @@ wait_for_github_actions() {
                     exit 1
                 fi
             else
-                found_workflow=true
-                echo -ne "\rWaiting for workflow '$workflow_name' to complete... ($((attempt * 5))s)  "
+                echo -ne "\rWaiting for workflow '$workflow_name' to complete... ($((SECONDS - start))s)  "
             fi
         else
-            echo -ne "\rWaiting for workflow to start... ($((attempt * 5))s)  "
+            echo -ne "\rWaiting for workflow to start... ($((SECONDS - start))s)  "
         fi
 
         sleep 5 || true
-        attempt=$((attempt + 1)) || true
     done
 
     echo ""  # Ensure we're on a new line after the loop
-    echo "DEBUG: Loop completed after $attempt attempts"
-
-    if [ $attempt -eq $max_attempts ]; then
-        print_warning "Timeout waiting for workflow. Check manually:"
-        echo "  https://github.com/$repo/actions"
-        if ! confirm "Continue anyway?"; then
-            exit 1
-        fi
+    print_warning "Workflow still running after $wait_minutes minutes (set RELEASE_WAIT_MINUTES to wait longer). Check manually:"
+    echo "  https://github.com/$repo/actions"
+    if ! confirm "Continue anyway?"; then
+        exit 1
     fi
     echo ""
 }
