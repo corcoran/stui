@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After Syncthing restarts, stui keeps receiving its events. It used to get none until Syncthing's new event numbers passed the old ones, which could take hours, so sync icons, the activity line and file states stopped updating
 - A folder that recovers from errors without any file changing, as can happen after a Syncthing restart, no longer keeps showing the errors in the folder list
 - Search counts characters, not bytes, for its two-character minimum: a single `é` no longer filters the list, and a query like `cé` or `日本` searches subdirectories too
+- In vim mode, `l` on a file opens the preview, like `→` and Enter. It used to do nothing
+- Vim keys now match their arrow keys everywhere: `h` closes the preview like `←`, `j` / `k` move in the folder type and ignore pattern menus and between versioning form fields like `↓` / `↑`, and `Home` jumps to the top of the update history in vim mode too
+- In the preview, `Home` / `End` jump to the top and bottom like `gg` / `G`, and `PageUp` / `PageDown` scroll a full page like `Ctrl-b` / `Ctrl-f` instead of half a page
 
 ---
 

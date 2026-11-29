@@ -100,6 +100,9 @@ enum LogMotion {
     Last,
 }
 
+/// Lines `PageUp`/`PageDown` and `Ctrl-b`/`Ctrl-f` scroll the preview; `Ctrl-u`/`Ctrl-d` half
+const PREVIEW_PAGE: u16 = 20;
+
 /// The motion for a key other than `g`
 fn log_motion(key: &KeyEvent, vim: bool) -> Option<LogMotion> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -618,7 +621,12 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
 
                 return Ok(());
             }
-            KeyCode::Home | KeyCode::Char('g')
+            KeyCode::Home => {
+                modal_state.selected_index = 0;
+                app.model.ui.vim_command_state = crate::model::VimCommandState::None;
+                return Ok(());
+            }
+            KeyCode::Char('g')
                 if app.model.ui.vim_mode
                     && app.model.ui.vim_command_state
                         == crate::model::VimCommandState::WaitingForSecondG =>
@@ -626,11 +634,6 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 // Jump to first (gg in vim mode)
                 modal_state.selected_index = 0;
                 app.model.ui.vim_command_state = crate::model::VimCommandState::None;
-                return Ok(());
-            }
-            KeyCode::Home if !app.model.ui.vim_mode => {
-                // Jump to first (non-vim mode)
-                modal_state.selected_index = 0;
                 return Ok(());
             }
             KeyCode::End | KeyCode::Char('G') if app.model.ui.vim_mode => {
@@ -709,14 +712,14 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
     // Handle pattern selection menu
     if let Some(pattern_state) = &mut app.model.ui.pattern_selection {
         match key.code {
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 let selected = pattern_state.selected_index.unwrap_or(0);
                 if selected > 0 {
                     pattern_state.selected_index = Some(selected - 1);
                 }
                 return Ok(());
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 let selected = pattern_state.selected_index.unwrap_or(0);
                 if selected < pattern_state.patterns.len() - 1 {
                     pattern_state.selected_index = Some(selected + 1);
@@ -792,8 +795,10 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
     if let Some(form) = &mut app.model.ui.versioning_form {
         let count = form.fields.len();
         match key.code {
-            KeyCode::Tab | KeyCode::Down => form.focused = (form.focused + 1) % count.max(1),
-            KeyCode::BackTab | KeyCode::Up => {
+            KeyCode::Tab | KeyCode::Down | KeyCode::Char('j') => {
+                form.focused = (form.focused + 1) % count.max(1)
+            }
+            KeyCode::BackTab | KeyCode::Up | KeyCode::Char('k') => {
                 form.focused = (form.focused + count.max(1) - 1) % count.max(1)
             }
             KeyCode::Backspace => {
@@ -973,13 +978,13 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
     // Handle folder type selection menu
     if let Some(type_state) = &mut app.model.ui.folder_type_selection {
         match key.code {
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 if type_state.selected_index > 0 {
                     type_state.selected_index -= 1;
                 }
                 return Ok(());
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 if type_state.selected_index < 2 {
                     // 3 options: 0, 1, 2
                     type_state.selected_index += 1;
@@ -1064,7 +1069,13 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
     }
     if let Some(popup_state) = &mut app.model.ui.file_info_popup {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Left | KeyCode::Backspace => {
+            KeyCode::Esc
+            | KeyCode::Char('?')
+            | KeyCode::Left
+            | KeyCode::Backspace
+            | KeyCode::Char('h')
+                if key.code != KeyCode::Char('h') || app.model.ui.vim_mode =>
+            {
                 // Close popup and trigger sixel cleanup if it was an image (terminal.clear once)
                 if popup_state.is_image {
                     app.model.ui.sixel_cleanup_frames = 1;
@@ -1097,34 +1108,29 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 return Ok(());
             }
             KeyCode::PageDown => {
-                // Scroll down by page (10 lines)
-                popup_state.scroll_offset = popup_state.scroll_offset.saturating_add(10);
+                popup_state.scroll_offset = popup_state.scroll_offset.saturating_add(PREVIEW_PAGE);
                 return Ok(());
             }
             KeyCode::PageUp => {
-                // Scroll up by page (10 lines)
-                popup_state.scroll_offset = popup_state.scroll_offset.saturating_sub(10);
+                popup_state.scroll_offset = popup_state.scroll_offset.saturating_sub(PREVIEW_PAGE);
                 return Ok(());
             }
-            // Vim keybindings for scrolling
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Ctrl-d: Half page down
-                popup_state.scroll_offset = popup_state.scroll_offset.saturating_add(10);
+                popup_state.scroll_offset =
+                    popup_state.scroll_offset.saturating_add(PREVIEW_PAGE / 2);
                 return Ok(());
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Ctrl-u: Half page up
-                popup_state.scroll_offset = popup_state.scroll_offset.saturating_sub(10);
+                popup_state.scroll_offset =
+                    popup_state.scroll_offset.saturating_sub(PREVIEW_PAGE / 2);
                 return Ok(());
             }
             KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Ctrl-f: Full page down
-                popup_state.scroll_offset = popup_state.scroll_offset.saturating_add(20);
+                popup_state.scroll_offset = popup_state.scroll_offset.saturating_add(PREVIEW_PAGE);
                 return Ok(());
             }
             KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Ctrl-b: Full page up
-                popup_state.scroll_offset = popup_state.scroll_offset.saturating_sub(20);
+                popup_state.scroll_offset = popup_state.scroll_offset.saturating_sub(PREVIEW_PAGE);
                 return Ok(());
             }
             KeyCode::Char('g') => {
@@ -1172,7 +1178,12 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 app.model.ui.vim_command_state = model::VimCommandState::None;
                 return Ok(());
             }
-            KeyCode::Char('G') => {
+            KeyCode::Home => {
+                popup_state.scroll_offset = 0;
+                app.model.ui.vim_command_state = model::VimCommandState::None;
+                return Ok(());
+            }
+            KeyCode::Char('G') | KeyCode::End => {
                 // Go to bottom (set to a very large number, will be clamped by rendering)
                 popup_state.scroll_offset = u16::MAX;
                 app.model.ui.vim_command_state = model::VimCommandState::None;
@@ -1748,11 +1759,7 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
         }
         KeyCode::Char('l') if app.model.ui.vim_mode => {
             app.model.ui.vim_command_state = model::VimCommandState::None;
-            if app.model.navigation.focus_level == 0 {
-                app.load_root_level(false).await?; // Not preview - actually enter folder
-            } else {
-                app.enter_directory().await?;
-            }
+            open_selected(app).await?;
         }
         KeyCode::Char('g') if app.model.ui.vim_mode => {
             let (new_state, should_jump) = crate::logic::ui::next_vim_command_state(
@@ -1805,40 +1812,7 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
             if app.model.ui.vim_mode {
                 app.model.ui.vim_command_state = model::VimCommandState::None;
             }
-            // Flush before navigation to save state
-            app.flush_pending_db_writes();
-            if app.model.navigation.focus_level == 0 {
-                app.load_root_level(false).await?; // Not preview - actually enter folder
-            } else {
-                // Check if selected item is a file - if so, show preview instead of navigating
-                if let Some(level) = app
-                    .model
-                    .navigation
-                    .breadcrumb_trail
-                    .get(app.model.navigation.focus_level - 1)
-                    && let Some(selected_idx) = level.selected_index
-                    && let Some(item) = level.display_items().get(selected_idx)
-                {
-                    if item.item_type != "FILE_INFO_TYPE_DIRECTORY" {
-                        // File - show preview (same logic as '?' key)
-                        let file_path = if let Some(prefix) = &level.prefix {
-                            format!("{}{}", prefix, item.name)
-                        } else {
-                            item.name.clone()
-                        };
-
-                        app.fetch_file_info_and_content(
-                            level.folder_id.clone(),
-                            file_path,
-                            item.clone(),
-                        )
-                        .await;
-                    } else {
-                        // Directory - navigate into it
-                        app.enter_directory().await?;
-                    }
-                }
-            }
+            open_selected(app).await?;
         }
         KeyCode::Up => {
             if app.model.ui.vim_mode {
@@ -1859,6 +1833,38 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Right, Enter and vim `l`: enter the selected folder or directory, or preview the selected
+/// file
+async fn open_selected(app: &mut App) -> Result<()> {
+    // Flush before navigation to save state
+    app.flush_pending_db_writes();
+    if app.model.navigation.focus_level == 0 {
+        // Enter the folder, not just preview it
+        return app.load_root_level(false).await;
+    }
+    let Some(level) = app
+        .model
+        .navigation
+        .breadcrumb_trail
+        .get(app.model.navigation.focus_level - 1)
+    else {
+        return Ok(());
+    };
+    let Some(item) = level.selected_item() else {
+        return Ok(());
+    };
+    if item.item_type == "FILE_INFO_TYPE_DIRECTORY" {
+        return app.enter_directory().await;
+    }
+    let file_path = match &level.prefix {
+        Some(prefix) => format!("{}{}", prefix, item.name),
+        None => item.name.clone(),
+    };
+    app.fetch_file_info_and_content(level.folder_id.clone(), file_path, item.clone())
+        .await;
     Ok(())
 }
 
@@ -2045,17 +2051,28 @@ mod tests {
         );
     }
 
-    /// Unlike Right and Enter, which preview a file
-    #[tokio::test]
-    async fn test_vim_l_on_a_file_does_nothing() {
+    /// The file shown in the preview after pressing `key` on a.txt
+    async fn previewed_after(key: KeyCode) -> Option<String> {
         let mut app = folder_list(true);
         press(&mut app, KeyCode::Char('l')).await;
         select(&mut app, "a.txt");
 
-        press(&mut app, KeyCode::Char('l')).await;
+        press(&mut app, key).await;
 
         assert_eq!(app.model.navigation.focus_level, 1);
-        assert!(app.model.ui.file_info_popup.is_none());
+        app.model.ui.file_info_popup.map(|popup| popup.file_path)
+    }
+
+    #[tokio::test]
+    async fn test_vim_l_on_a_file_previews_it_like_right() {
+        assert_eq!(
+            previewed_after(KeyCode::Right).await.as_deref(),
+            Some("a.txt")
+        );
+        assert_eq!(
+            previewed_after(KeyCode::Char('l')).await.as_deref(),
+            Some("a.txt")
+        );
     }
 
     #[tokio::test]
@@ -2184,5 +2201,202 @@ mod tests {
 
         assert!(deleted);
         assert_eq!(app.model.ui.confirm_action, None);
+    }
+
+    // ========================================
+    // VIM KEYS MATCH THEIR ARROW KEYS
+    // ========================================
+
+    /// Vim mode, previewing a.txt in the root of media
+    async fn previewing(vim: bool) -> App {
+        let mut app = folder_list(true);
+        press(&mut app, KeyCode::Char('l')).await;
+        select(&mut app, "a.txt");
+        press(&mut app, KeyCode::Right).await;
+        assert!(app.model.ui.file_info_popup.is_some());
+        app.model.ui.vim_mode = vim;
+        app
+    }
+
+    /// The preview's scroll offset after `key`, starting from `from`
+    async fn preview_scroll_after(from: u16, key: KeyCode, modifiers: KeyModifiers) -> u16 {
+        let mut app = previewing(true).await;
+        app.model.ui.file_info_popup.as_mut().unwrap().scroll_offset = from;
+        press_with(&mut app, key, modifiers).await;
+        app.model.ui.file_info_popup.as_ref().unwrap().scroll_offset
+    }
+
+    #[tokio::test]
+    async fn test_vim_h_closes_the_preview_like_left() {
+        let mut app = previewing(true).await;
+        press(&mut app, KeyCode::Char('h')).await;
+        assert!(app.model.ui.file_info_popup.is_none());
+
+        let mut app = previewing(true).await;
+        press(&mut app, KeyCode::Left).await;
+        assert!(app.model.ui.file_info_popup.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_h_keeps_the_preview_open_without_vim_mode() {
+        let mut app = previewing(false).await;
+
+        press(&mut app, KeyCode::Char('h')).await;
+
+        assert!(app.model.ui.file_info_popup.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_preview_home_and_end_jump_like_gg_and_g() {
+        let none = KeyModifiers::NONE;
+        let shift = KeyModifiers::SHIFT;
+        assert_eq!(preview_scroll_after(50, KeyCode::Home, none).await, 0);
+        assert_eq!(
+            preview_scroll_after(50, KeyCode::End, none).await,
+            preview_scroll_after(50, KeyCode::Char('G'), shift).await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_preview_page_keys_scroll_like_ctrl_f_and_ctrl_b() {
+        let none = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+        assert_eq!(
+            preview_scroll_after(50, KeyCode::PageDown, none).await,
+            preview_scroll_after(50, KeyCode::Char('f'), ctrl).await
+        );
+        assert_eq!(
+            preview_scroll_after(50, KeyCode::PageUp, none).await,
+            preview_scroll_after(50, KeyCode::Char('b'), ctrl).await
+        );
+        assert_ne!(
+            preview_scroll_after(50, KeyCode::PageDown, none).await,
+            preview_scroll_after(50, KeyCode::Char('d'), ctrl).await,
+            "a page is a full page, not half"
+        );
+    }
+
+    /// Folder list with `media` (Send & Receive) and its type menu open on it
+    async fn folder_type_menu() -> App {
+        let mut app = folder_list(true);
+        press(&mut app, KeyCode::Char('c')).await;
+        assert!(app.model.ui.folder_type_selection.is_some());
+        app
+    }
+
+    fn folder_type_index(app: &App) -> usize {
+        app.model
+            .ui
+            .folder_type_selection
+            .as_ref()
+            .unwrap()
+            .selected_index
+    }
+
+    #[tokio::test]
+    async fn test_folder_type_menu_moves_with_j_and_k_like_arrows() {
+        let mut arrows = folder_type_menu().await;
+        let mut vim = folder_type_menu().await;
+        let start = folder_type_index(&arrows);
+
+        press(&mut arrows, KeyCode::Down).await;
+        press(&mut vim, KeyCode::Char('j')).await;
+        assert_eq!(folder_type_index(&vim), folder_type_index(&arrows));
+        assert_ne!(folder_type_index(&vim), start);
+
+        press(&mut arrows, KeyCode::Up).await;
+        press(&mut vim, KeyCode::Char('k')).await;
+        assert_eq!(folder_type_index(&vim), start);
+        assert_eq!(folder_type_index(&arrows), start);
+    }
+
+    fn pattern_menu() -> App {
+        let mut app = create_test_app();
+        view_folder_root(&mut app, "media", vec![file_item("a.mkv")]);
+        app.model.ui.pattern_selection = Some(crate::model::PatternSelectionState {
+            folder_id: "media".to_string(),
+            item_name: "a.mkv".to_string(),
+            patterns: vec!["/a.mkv".to_string(), "*.mkv".to_string()],
+            selected_index: Some(0),
+        });
+        app
+    }
+
+    fn pattern_index(app: &App) -> Option<usize> {
+        app.model
+            .ui
+            .pattern_selection
+            .as_ref()
+            .unwrap()
+            .selected_index
+    }
+
+    #[tokio::test]
+    async fn test_pattern_menu_moves_with_j_and_k_like_arrows() {
+        let mut arrows = pattern_menu();
+        let mut vim = pattern_menu();
+
+        press(&mut arrows, KeyCode::Down).await;
+        press(&mut vim, KeyCode::Char('j')).await;
+        assert_eq!(pattern_index(&vim), Some(1));
+        assert_eq!(pattern_index(&arrows), Some(1));
+
+        press(&mut arrows, KeyCode::Up).await;
+        press(&mut vim, KeyCode::Char('k')).await;
+        assert_eq!(pattern_index(&vim), Some(0));
+        assert_eq!(pattern_index(&arrows), Some(0));
+    }
+
+    fn history_popup(vim: bool) -> App {
+        let mut app = create_test_app();
+        app.model.ui.vim_mode = vim;
+        let entries = (0..20)
+            .map(|n| crate::model::types::FolderHistoryEntry {
+                timestamp: std::time::SystemTime::UNIX_EPOCH,
+                event_type: "Modified".to_string(),
+                file_path: format!("f{n}"),
+                file_size: None,
+            })
+            .collect();
+        app.model.ui.folder_history_modal = Some(crate::model::types::FolderHistoryModal {
+            folder_id: "media".to_string(),
+            folder_label: "media".to_string(),
+            entries,
+            selected_index: 10,
+            total_files_scanned: 20,
+            loading: false,
+            has_more: false,
+            current_offset: 20,
+            all_files_sorted: None,
+        });
+        app
+    }
+
+    fn history_index(app: &App) -> usize {
+        app.model
+            .ui
+            .folder_history_modal
+            .as_ref()
+            .unwrap()
+            .selected_index
+    }
+
+    #[tokio::test]
+    async fn test_history_home_jumps_to_the_first_entry_in_both_modes() {
+        for vim in [false, true] {
+            let mut app = history_popup(vim);
+            press(&mut app, KeyCode::Home).await;
+            assert_eq!(history_index(&app), 0, "vim mode {vim}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_history_gg_still_jumps_to_the_first_entry() {
+        let mut app = history_popup(true);
+
+        press(&mut app, KeyCode::Char('g')).await;
+        press(&mut app, KeyCode::Char('g')).await;
+
+        assert_eq!(history_index(&app), 0);
     }
 }

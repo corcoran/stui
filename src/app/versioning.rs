@@ -348,6 +348,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_form_focus_moves_with_j_and_k_like_arrows() {
+        let mut app = with_folder(create_test_app(), simple(), false);
+        keys(&mut app, &[Char('v'), Enter]).await;
+
+        press(&mut app, Char('j')).await;
+        assert_eq!(app.model.ui.versioning_form.as_ref().unwrap().focused, 1);
+        press(&mut app, Char('k')).await;
+        assert_eq!(app.model.ui.versioning_form.as_ref().unwrap().focused, 0);
+        assert_eq!(texts(&app), ["5", "0"], "j and k are not typed");
+    }
+
+    #[tokio::test]
     async fn test_form_bad_field_blocks_saving() {
         let (mut app, mut requests) = stubbed(simple(), false).await;
 
