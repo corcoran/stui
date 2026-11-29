@@ -102,7 +102,7 @@ pub fn handle_cache_invalidation(app: &mut App, invalidation: CacheInvalidation)
             // Don't update last_folder_updates here - Directory events (RemoteIndexUpdated)
             // don't have specific file paths. We get accurate file paths from:
             // 1. /rest/stats/folder on startup (all files, local and remote)
-            // 2. File events with exact paths: LocalIndexUpdated, ItemFinished, LocalChangeDetected, RemoteChangeDetected
+            // 2. File events with exact paths: LocalIndexUpdated, ItemFinished
 
             // Existing states stay on screen until the re-browse and its FileInfo requests replace them
             if !app.model.navigation.breadcrumb_trail.is_empty()
@@ -260,6 +260,26 @@ pub fn handle_cache_invalidation(app: &mut App, invalidation: CacheInvalidation)
         CacheInvalidation::FolderConfigChanged => {
             crate::log_debug("DEBUG [Event]: Config saved, folder list will be refetched");
             app.model.ui.folder_config_stale = true;
+        }
+        // Only for a folder stui believes is settled: the status poll covers busy ones, and
+        // /rest/db/status is expensive
+        CacheInvalidation::FolderStateChanged { folder_id } => {
+            let polled = app
+                .model
+                .syncthing
+                .folder_statuses
+                .get(&folder_id)
+                .is_some_and(|status| crate::logic::folder::is_transient_state(&status.state));
+            if !polled {
+                crate::log_debug(&format!(
+                    "DEBUG [Event]: State of folder={} changed, refetching its status",
+                    folder_id
+                ));
+                let _ = app.api_tx.send(ApiRequest::GetFolderStatus {
+                    folder_id,
+                    requested_at: std::time::Instant::now(),
+                });
+            }
         }
         CacheInvalidation::Activity {
             folder_id,
@@ -4405,6 +4425,53 @@ mod tests {
     // ========================================
     // FOLDER CONFIG CHANGED OUTSIDE STUI
     // ========================================
+
+    /// Folder status requests after `media` changes state, while stui knows it as `known`
+    fn status_requests_after_state_change(known: Option<&str>) -> Vec<String> {
+        let (mut app, mut rx) = create_test_app_with_api_rx();
+        if let Some(state) = known {
+            app.model
+                .syncthing
+                .folder_statuses
+                .insert("media".to_string(), folder_status(state));
+        }
+
+        handle_cache_invalidation(
+            &mut app,
+            CacheInvalidation::FolderStateChanged {
+                folder_id: "media".to_string(),
+            },
+        );
+
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|req| match req {
+                ApiRequest::GetFolderStatus { folder_id, .. } => Some(folder_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A folder in error or idle isn't polled, so a recovery with no index change would
+    /// otherwise go unseen
+    #[test]
+    fn test_state_change_of_a_settled_folder_requests_its_status() {
+        assert_eq!(
+            status_requests_after_state_change(Some("error")),
+            vec!["media"]
+        );
+        assert_eq!(
+            status_requests_after_state_change(Some("idle")),
+            vec!["media"]
+        );
+        assert_eq!(status_requests_after_state_change(None), vec!["media"]);
+    }
+
+    /// The 2 s poll already fetches a busy folder's status, and /rest/db/status is expensive
+    #[test]
+    fn test_state_change_of_a_polled_folder_requests_nothing() {
+        assert!(status_requests_after_state_change(Some("syncing")).is_empty());
+        assert!(status_requests_after_state_change(Some("scanning")).is_empty());
+    }
 
     #[test]
     fn test_config_saved_marks_folder_config_stale() {

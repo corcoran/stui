@@ -74,12 +74,99 @@ pub(crate) fn item_finished_failed(data: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
-/// The invalidation a config event sends, if any
+/// The invalidation a config event sends, if any. The event's payload is never used: one
+/// replayed after a restart carries an old config, so the app refetches the config instead.
 pub(crate) fn config_invalidation(event_type: &str) -> Option<CacheInvalidation> {
     (event_type == "ConfigSaved").then_some(CacheInvalidation::FolderConfigChanged)
 }
 
-#[derive(Debug, Clone)]
+/// What the app is told about one event, in the order it is told. A directory item has
+/// `"type": "dir"`; a trailing `/` also counts.
+pub(crate) fn invalidations_for(event: &SyncthingEvent) -> Vec<CacheInvalidation> {
+    if let Some(invalidation) = config_invalidation(&event.event_type) {
+        return vec![invalidation];
+    }
+    let data = &event.data;
+    let Some(folder_id) = data.get("folder").and_then(|v| v.as_str()) else {
+        return Vec::new();
+    };
+    let folder_id = folder_id.to_string();
+    let item = data.get("item").and_then(|v| v.as_str());
+    let timestamp = parse_event_time(&event.time);
+    match (event.event_type.as_str(), item) {
+        ("LocalIndexUpdated", _) => data
+            .get("filenames")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str())
+            .map(|file_path| CacheInvalidation::File {
+                folder_id: folder_id.clone(),
+                file_path: file_path.to_string(),
+                timestamp,
+            })
+            .collect(),
+        ("ItemStarted", Some(item)) => vec![CacheInvalidation::ItemStarted {
+            folder_id,
+            file_path: item.to_string(),
+            timestamp,
+        }],
+        ("ItemFinished", Some(item)) => {
+            let action = data.get("action").and_then(|v| v.as_str());
+            let is_dir =
+                data.get("type").and_then(|v| v.as_str()) == Some("dir") || item.ends_with('/');
+            let display_name = item
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(item);
+            let event_message = format!(
+                "{} {} '{}'",
+                action.unwrap_or("synced").to_uppercase(),
+                if is_dir { "folder" } else { "file" },
+                display_name
+            );
+            let invalidation = if is_dir {
+                CacheInvalidation::Directory {
+                    folder_id: folder_id.clone(),
+                    dir_path: item.to_string(),
+                    timestamp,
+                }
+            } else {
+                CacheInvalidation::File {
+                    folder_id: folder_id.clone(),
+                    file_path: item.to_string(),
+                    timestamp,
+                }
+            };
+            vec![
+                CacheInvalidation::ItemFinished {
+                    folder_id: folder_id.clone(),
+                    file_path: item.to_string(),
+                    failed: item_finished_failed(data),
+                    deleted: action == Some("delete"),
+                    timestamp,
+                },
+                CacheInvalidation::Activity {
+                    folder_id,
+                    event_message,
+                    timestamp,
+                },
+                invalidation,
+            ]
+        }
+        // Empty path: the whole folder; the sequence check decides what to re-browse
+        ("RemoteIndexUpdated", _) => vec![CacheInvalidation::Directory {
+            folder_id,
+            dir_path: String::new(),
+            timestamp,
+        }],
+        ("StateChanged", _) => vec![CacheInvalidation::FolderStateChanged { folder_id }],
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum CacheInvalidation {
     /// Invalidate a single file
     File {
@@ -114,6 +201,8 @@ pub enum CacheInvalidation {
     },
     /// Syncthing saved its config (folders may be paused, resumed, added or edited)
     FolderConfigChanged,
+    /// The folder's state changed (idle, scanning, syncing, error, ...)
+    FolderStateChanged { folder_id: String },
     /// Activity event for status bar display
     Activity {
         folder_id: String,
@@ -145,303 +234,147 @@ pub fn spawn_event_listener(
     });
 }
 
+/// Where to resume once the latest event ID is known: 0 when it is below the last one seen
+/// (Syncthing restarted, and since=0 returns only the new run's events), else where it was
+fn resume_id(last_seen: u64, latest: Option<u64>) -> u64 {
+    match latest {
+        Some(latest) if latest < last_seen => 0,
+        _ => last_seen,
+    }
+}
+
+/// Long-polls `/rest/events`. Syncthing numbers events from 1 again after a restart, and
+/// a poll `since` an ID from before it returns nothing until the new run passes that ID.
+/// So whenever a restart may have gone unseen (at startup, after an error, after an empty
+/// poll), the next poll first asks for the latest ID and resumes from 0 if it is lower.
+struct EventPoller {
+    client: Client,
+    base_url: String,
+    api_key: String,
+    last_event_id: u64,
+    check_restart: bool,
+}
+
+impl EventPoller {
+    fn new(base_url: String, api_key: String, last_event_id: u64) -> Self {
+        Self {
+            client: Client::new(),
+            base_url,
+            api_key,
+            last_event_id,
+            check_restart: true,
+        }
+    }
+
+    /// One long poll: the events after the last one seen
+    async fn poll(&mut self) -> Result<Vec<SyncthingEvent>> {
+        if self.check_restart {
+            let latest = self
+                .get_events("since=0&limit=1&timeout=1")
+                .await?
+                .last()
+                .map(|event| event.id);
+            let resume = resume_id(self.last_event_id, latest);
+            if resume != self.last_event_id {
+                log_debug(&format!(
+                    "DEBUG [EVENT LISTENER]: Syncthing restarted (latest event {:?}, last seen {}), resuming from 0",
+                    latest, self.last_event_id
+                ));
+            }
+            self.last_event_id = resume;
+            self.check_restart = false;
+        }
+
+        let query = format!("since={}&timeout=60", self.last_event_id);
+        let events = match self.get_events(&query).await {
+            Ok(events) => events,
+            Err(e) => {
+                self.check_restart = true;
+                return Err(e);
+            }
+        };
+        log_debug(&format!(
+            "DEBUG [EVENT LISTENER]: Received {} events",
+            events.len()
+        ));
+        if events.is_empty() {
+            self.check_restart = true;
+        }
+        for event in &events {
+            if event.id != self.last_event_id + 1 && self.last_event_id > 0 {
+                log_debug(&format!(
+                    "DEBUG [EVENT]: WARNING - Missed events! Last ID: {}, Current ID: {}",
+                    self.last_event_id, event.id
+                ));
+            }
+            self.last_event_id = event.id;
+        }
+        Ok(events)
+    }
+
+    async fn get_events(&self, query: &str) -> Result<Vec<SyncthingEvent>> {
+        let url = format!("{}/rest/events?{}", self.base_url, query);
+        log_debug(&format!("DEBUG [EVENT LISTENER]: Polling {}", url));
+        let events = self
+            .client
+            .get(&url)
+            .header("X-API-Key", &self.api_key)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Vec<SyncthingEvent>>()
+            .await?;
+        Ok(events)
+    }
+}
+
 async fn event_listener_loop(
     base_url: String,
     api_key: String,
-    mut last_event_id: u64,
+    last_event_id: u64,
     invalidation_tx: mpsc::UnboundedSender<CacheInvalidation>,
     event_id_tx: mpsc::UnboundedSender<u64>,
 ) -> Result<()> {
-    let client = Client::new();
-
     log_debug(&format!(
         "DEBUG [EVENT LISTENER]: Starting event listener, base_url={} last_event_id={}",
         base_url, last_event_id
     ));
-
-    // Track if we've tried resetting event ID (to avoid reset loop)
-    let mut tried_reset = false;
+    let mut poller = EventPoller::new(base_url, api_key, last_event_id);
 
     loop {
-        // Make long-polling request
-        let url = format!(
-            "{}/rest/events?since={}&timeout=60",
-            base_url, last_event_id
-        );
-        log_debug(&format!("DEBUG [EVENT LISTENER]: Polling {}", url));
-
-        match client.get(&url).header("X-API-Key", &api_key).send().await {
-            Ok(response) => {
-                let status = response.status();
-                log_debug(&format!(
-                    "DEBUG [EVENT LISTENER]: Got response, status={}",
-                    status
-                ));
-
-                match response.json::<Vec<SyncthingEvent>>().await {
-                    Ok(events) => {
-                        log_debug(&format!(
-                            "DEBUG [EVENT LISTENER]: Received {} events",
-                            events.len()
-                        ));
-
-                        // If we've been getting 0 events and last_event_id is high,
-                        // Syncthing might have restarted - try resetting to 0 once
-                        if events.is_empty() && last_event_id > 1000 && !tried_reset {
-                            last_event_id = 0;
-                            tried_reset = true;
-                            // Persist the reset so next startup uses 0
-                            let _ = event_id_tx.send(0);
-                            continue;
-                        }
-
-                        for event in &events {
-                            // Debug: Log all events
-                            log_debug(&format!(
-                                "DEBUG [EVENT]: id={} type={} data={}",
-                                event.id, event.event_type, event.data
-                            ));
-
-                            // Check for missed events (gap in IDs)
-                            if event.id != last_event_id + 1 && last_event_id > 0 {
-                                log_debug(&format!(
-                                    "DEBUG [EVENT]: WARNING - Missed events! Last ID: {}, Current ID: {}",
-                                    last_event_id, event.id
-                                ));
-                            }
-
-                            // Process events we care about
-                            match event.event_type.as_str() {
-                                "LocalIndexUpdated" => {
-                                    // LocalIndexUpdated has a "filenames" array instead of "item"
-                                    if let Some(folder_id) =
-                                        event.data.get("folder").and_then(|v| v.as_str())
-                                        && let Some(filenames) =
-                                            event.data.get("filenames").and_then(|v| v.as_array())
-                                    {
-                                        let timestamp = parse_event_time(&event.time);
-                                        for filename in filenames {
-                                            if let Some(file_path) = filename.as_str() {
-                                                let invalidation = CacheInvalidation::File {
-                                                    folder_id: folder_id.to_string(),
-                                                    file_path: file_path.to_string(),
-                                                    timestamp,
-                                                };
-
-                                                log_debug(&format!(
-                                                    "DEBUG [EVENT]: Sending invalidation: {:?}",
-                                                    invalidation
-                                                ));
-                                                let _ = invalidation_tx.send(invalidation);
-                                            }
-                                        }
-                                    }
-                                }
-                                "ItemStarted" => {
-                                    if let Some(folder_id) =
-                                        event.data.get("folder").and_then(|v| v.as_str())
-                                        && let Some(item_path) =
-                                            event.data.get("item").and_then(|v| v.as_str())
-                                    {
-                                        let timestamp = parse_event_time(&event.time);
-                                        let invalidation = CacheInvalidation::ItemStarted {
-                                            folder_id: folder_id.to_string(),
-                                            file_path: item_path.to_string(),
-                                            timestamp,
-                                        };
-                                        log_debug(&format!(
-                                            "DEBUG [EVENT]: ItemStarted: {:?}",
-                                            invalidation
-                                        ));
-                                        let _ = invalidation_tx.send(invalidation);
-                                    }
-                                }
-                                "ItemFinished" => {
-                                    if let Some(folder_id) =
-                                        event.data.get("folder").and_then(|v| v.as_str())
-                                        && let Some(item_path) =
-                                            event.data.get("item").and_then(|v| v.as_str())
-                                    {
-                                        let timestamp = parse_event_time(&event.time);
-
-                                        // Send ItemFinished notification
-                                        let finished_invalidation =
-                                            CacheInvalidation::ItemFinished {
-                                                folder_id: folder_id.to_string(),
-                                                file_path: item_path.to_string(),
-                                                failed: item_finished_failed(&event.data),
-                                                deleted: event
-                                                    .data
-                                                    .get("action")
-                                                    .and_then(|v| v.as_str())
-                                                    == Some("delete"),
-                                                timestamp,
-                                            };
-                                        log_debug(&format!(
-                                            "DEBUG [EVENT]: ItemFinished: {:?}",
-                                            finished_invalidation
-                                        ));
-                                        let _ = invalidation_tx.send(finished_invalidation);
-
-                                        // Send Activity event for status bar
-                                        let action = event
-                                            .data
-                                            .get("action")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("synced");
-                                        let item_type =
-                                            event.data.get("type").and_then(|v| v.as_str());
-                                        let item_type_str = if item_type == Some("dir")
-                                            || item_path.ends_with('/')
-                                        {
-                                            "folder"
-                                        } else {
-                                            "file"
-                                        };
-
-                                        // Extract just the filename/dirname for display
-                                        let display_name = item_path
-                                            .trim_end_matches('/')
-                                            .split('/')
-                                            .next_back()
-                                            .unwrap_or(item_path);
-
-                                        let event_message = format!(
-                                            "{} {} '{}'",
-                                            action.to_uppercase(),
-                                            item_type_str,
-                                            display_name
-                                        );
-
-                                        let activity_event = CacheInvalidation::Activity {
-                                            folder_id: folder_id.to_string(),
-                                            event_message,
-                                            timestamp,
-                                        };
-                                        log_debug(&format!(
-                                            "DEBUG [EVENT]: Activity: {:?}",
-                                            activity_event
-                                        ));
-                                        let _ = invalidation_tx.send(activity_event);
-
-                                        // Also send cache invalidation
-                                        let cache_invalidation = if item_type == Some("dir")
-                                            || item_path.ends_with('/')
-                                        {
-                                            CacheInvalidation::Directory {
-                                                folder_id: folder_id.to_string(),
-                                                dir_path: item_path.to_string(),
-                                                timestamp,
-                                            }
-                                        } else {
-                                            CacheInvalidation::File {
-                                                folder_id: folder_id.to_string(),
-                                                file_path: item_path.to_string(),
-                                                timestamp,
-                                            }
-                                        };
-                                        log_debug(&format!(
-                                            "DEBUG [EVENT]: Sending cache invalidation: {:?}",
-                                            cache_invalidation
-                                        ));
-                                        let _ = invalidation_tx.send(cache_invalidation);
-                                    }
-                                }
-                                "LocalChangeDetected" | "RemoteChangeDetected" => {
-                                    if let Some(folder_id) =
-                                        event.data.get("folder").and_then(|v| v.as_str())
-                                        && let Some(item_path) =
-                                            event.data.get("item").and_then(|v| v.as_str())
-                                    {
-                                        let timestamp = parse_event_time(&event.time);
-                                        // Check if it's a directory
-                                        let item_type =
-                                            event.data.get("type").and_then(|v| v.as_str());
-
-                                        let invalidation = if item_type == Some("dir")
-                                            || item_path.ends_with('/')
-                                        {
-                                            // Directory change - invalidate entire directory
-                                            CacheInvalidation::Directory {
-                                                folder_id: folder_id.to_string(),
-                                                dir_path: item_path.to_string(),
-                                                timestamp,
-                                            }
-                                        } else {
-                                            // File change - invalidate single file
-                                            CacheInvalidation::File {
-                                                folder_id: folder_id.to_string(),
-                                                file_path: item_path.to_string(),
-                                                timestamp,
-                                            }
-                                        };
-
-                                        log_debug(&format!(
-                                            "DEBUG [EVENT]: Sending invalidation: {:?}",
-                                            invalidation
-                                        ));
-                                        let _ = invalidation_tx.send(invalidation);
-                                    }
-                                }
-                                "RemoteIndexUpdated" => {
-                                    // Remote device's index changed - invalidate entire folder
-                                    // This triggers sequence check which will refresh Browse if needed
-                                    if let Some(folder_id) =
-                                        event.data.get("folder").and_then(|v| v.as_str())
-                                    {
-                                        let timestamp = parse_event_time(&event.time);
-                                        let invalidation = CacheInvalidation::Directory {
-                                            folder_id: folder_id.to_string(),
-                                            dir_path: String::new(), // Empty = entire folder
-                                            timestamp,
-                                        };
-
-                                        log_debug(&format!(
-                                            "DEBUG [EVENT]: RemoteIndexUpdated - invalidating entire folder: {}",
-                                            folder_id
-                                        ));
-                                        let _ = invalidation_tx.send(invalidation);
-                                    }
-                                }
-                                // The payload may be an old config replayed after a restart,
-                                // so the app refetches the config instead of using it
-                                event_type => match config_invalidation(event_type) {
-                                    Some(invalidation) => {
-                                        let _ = invalidation_tx.send(invalidation);
-                                    }
-                                    None => log_debug(&format!(
-                                        "DEBUG [EVENT]: Ignoring event type: {}",
-                                        event_type
-                                    )),
-                                },
-                            }
-
-                            last_event_id = event.id;
-                        }
-
-                        // Persist event ID every batch (not every single event for performance)
-                        if !events.is_empty() {
-                            log_debug(&format!(
-                                "DEBUG [EVENT LISTENER]: Persisting last_event_id={}",
-                                last_event_id
-                            ));
-                            let _ = event_id_tx.send(last_event_id);
-                        }
-                    }
-                    Err(_) => {
-                        log_debug("DEBUG [EVENT LISTENER]: Failed to parse events JSON");
-                    }
-                }
-            }
+        let events = match poller.poll().await {
+            Ok(events) => events,
             Err(e) => {
                 log_debug(&format!("DEBUG [EVENT LISTENER]: Connection error: {}", e));
-                // Wait before retrying
                 tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        for event in &events {
+            log_debug(&format!(
+                "DEBUG [EVENT]: id={} type={} data={}",
+                event.id, event.event_type, event.data
+            ));
+            let invalidations = invalidations_for(event);
+            if invalidations.is_empty() {
+                log_debug(&format!(
+                    "DEBUG [EVENT]: Ignoring event type: {}",
+                    event.event_type
+                ));
+            }
+            for invalidation in invalidations {
+                log_debug(&format!("DEBUG [EVENT]: Sending {:?}", invalidation));
+                let _ = invalidation_tx.send(invalidation);
             }
         }
-
-        // Loop continues immediately - long-polling pattern
-        // If timeout occurred (empty array), we keep same last_event_id and try again
+        // Once per batch, not per event
+        if !events.is_empty() {
+            log_debug(&format!(
+                "DEBUG [EVENT LISTENER]: Persisting last_event_id={}",
+                poller.last_event_id
+            ));
+            let _ = event_id_tx.send(poller.last_event_id);
+        }
     }
 }
 
@@ -580,5 +513,433 @@ mod tests {
     fn test_other_events_report_no_config_change() {
         assert!(config_invalidation("FolderSummary").is_none());
         assert!(config_invalidation("ItemFinished").is_none());
+    }
+
+    // ========================================
+    // EVENTS TO INVALIDATIONS
+    // ========================================
+
+    /// 2026-11-28T10:00:00Z
+    fn at() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_795_860_000)
+    }
+
+    fn event(event_type: &str, data: serde_json::Value) -> SyncthingEvent {
+        SyncthingEvent {
+            id: 7,
+            global_id: 7,
+            time: "2026-11-28T10:00:00Z".to_string(),
+            event_type: event_type.to_string(),
+            data,
+        }
+    }
+
+    fn file(path: &str) -> CacheInvalidation {
+        CacheInvalidation::File {
+            folder_id: "media".to_string(),
+            file_path: path.to_string(),
+            timestamp: at(),
+        }
+    }
+
+    fn dir(path: &str) -> CacheInvalidation {
+        CacheInvalidation::Directory {
+            folder_id: "media".to_string(),
+            dir_path: path.to_string(),
+            timestamp: at(),
+        }
+    }
+
+    fn finished(path: &str, failed: bool, deleted: bool) -> CacheInvalidation {
+        CacheInvalidation::ItemFinished {
+            folder_id: "media".to_string(),
+            file_path: path.to_string(),
+            failed,
+            deleted,
+            timestamp: at(),
+        }
+    }
+
+    fn activity(message: &str) -> CacheInvalidation {
+        CacheInvalidation::Activity {
+            folder_id: "media".to_string(),
+            event_message: message.to_string(),
+            timestamp: at(),
+        }
+    }
+
+    #[test]
+    fn test_local_index_updated_invalidates_each_file() {
+        let event = event(
+            "LocalIndexUpdated",
+            serde_json::json!({
+                "folder": "media", "items": 2, "filenames": ["a.mkv", "dir/b.txt"],
+                "sequence": 12, "version": 12
+            }),
+        );
+
+        assert_eq!(
+            invalidations_for(&event),
+            vec![file("a.mkv"), file("dir/b.txt")]
+        );
+    }
+
+    #[test]
+    fn test_item_started_reports_the_item() {
+        let event = event(
+            "ItemStarted",
+            serde_json::json!({"folder": "media", "item": "a.mkv", "type": "file", "action": "update"}),
+        );
+
+        assert_eq!(
+            invalidations_for(&event),
+            vec![CacheInvalidation::ItemStarted {
+                folder_id: "media".to_string(),
+                file_path: "a.mkv".to_string(),
+                timestamp: at(),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_item_finished_file_reports_finish_activity_and_file() {
+        let event = event(
+            "ItemFinished",
+            serde_json::json!({
+                "folder": "media", "item": "dir/a.mkv", "error": null, "type": "file",
+                "action": "update"
+            }),
+        );
+
+        assert_eq!(
+            invalidations_for(&event),
+            vec![
+                finished("dir/a.mkv", false, false),
+                activity("UPDATE file 'a.mkv'"),
+                file("dir/a.mkv"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_item_finished_deleted_directory_invalidates_the_directory() {
+        let event = event(
+            "ItemFinished",
+            serde_json::json!({
+                "folder": "media", "item": "photos/2024", "error": null, "type": "dir",
+                "action": "delete"
+            }),
+        );
+
+        assert_eq!(
+            invalidations_for(&event),
+            vec![
+                finished("photos/2024", false, true),
+                activity("DELETE folder '2024'"),
+                dir("photos/2024"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_item_finished_with_error_reports_failure() {
+        let event = event(
+            "ItemFinished",
+            serde_json::json!({
+                "folder": "media", "item": "a.mkv", "error": "permission denied",
+                "type": "file", "action": "update"
+            }),
+        );
+
+        assert_eq!(invalidations_for(&event)[0], finished("a.mkv", true, false));
+    }
+
+    #[test]
+    fn test_item_finished_without_action_or_type_reads_as_synced_file() {
+        let event = event(
+            "ItemFinished",
+            serde_json::json!({"folder": "media", "item": "a.mkv"}),
+        );
+
+        assert_eq!(
+            invalidations_for(&event)[1..],
+            [activity("SYNCED file 'a.mkv'"), file("a.mkv")]
+        );
+    }
+
+    #[test]
+    fn test_item_finished_trailing_slash_is_a_directory() {
+        let event = event(
+            "ItemFinished",
+            serde_json::json!({"folder": "media", "item": "photos/", "action": "update"}),
+        );
+
+        assert_eq!(
+            invalidations_for(&event)[1..],
+            [activity("UPDATE folder 'photos'"), dir("photos/")]
+        );
+    }
+
+    #[test]
+    fn test_remote_index_updated_invalidates_the_whole_folder() {
+        let event = event(
+            "RemoteIndexUpdated",
+            serde_json::json!({
+                "device": "MLCMR7B", "folder": "media", "items": 3, "sequence": 40,
+                "version": 40
+            }),
+        );
+
+        assert_eq!(invalidations_for(&event), vec![dir("")]);
+    }
+
+    #[test]
+    fn test_state_changed_reports_the_folder() {
+        let event = event(
+            "StateChanged",
+            serde_json::json!({"folder": "media", "from": "error", "to": "syncing", "duration": 1.5}),
+        );
+
+        assert_eq!(
+            invalidations_for(&event),
+            vec![CacheInvalidation::FolderStateChanged {
+                folder_id: "media".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn test_config_saved_reports_a_config_change() {
+        let event = event("ConfigSaved", serde_json::json!({"version": 51}));
+
+        assert_eq!(
+            invalidations_for(&event),
+            vec![CacheInvalidation::FolderConfigChanged]
+        );
+    }
+
+    #[test]
+    fn test_other_events_report_nothing() {
+        let event = event(
+            "FolderSummary",
+            serde_json::json!({"folder": "media", "summary": {}}),
+        );
+
+        assert!(invalidations_for(&event).is_empty());
+    }
+
+    #[test]
+    fn test_item_event_without_folder_reports_nothing() {
+        let event = event("ItemStarted", serde_json::json!({"item": "a.mkv"}));
+
+        assert!(invalidations_for(&event).is_empty());
+    }
+
+    // ========================================
+    // RESUMING AFTER A SYNCTHING RESTART
+    // ========================================
+
+    #[test]
+    fn test_resume_id() {
+        for (last_seen, latest, want) in [
+            (475, Some(32), 0), // restarted: the new run is behind
+            (30, Some(92), 30), // events since: carry on
+            (30, Some(30), 30), // nothing new
+            (30, None, 30),     // no events at all: nothing to compare
+            (0, Some(5), 0),    // first run of stui
+        ] {
+            assert_eq!(
+                resume_id(last_seen, latest),
+                want,
+                "last seen {last_seen}, latest {latest:?}"
+            );
+        }
+    }
+
+    use crate::test_http::{DROP_CONNECTION, RecordedRequest, spawn_recording_stub};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    const LATEST_QUERY: &str = "since=0&limit=1&timeout=1";
+
+    /// `/rest/events` reply holding events with these IDs
+    fn events_json(ids: &[u64]) -> &'static str {
+        let events: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id, "globalID": id, "time": "2026-11-28T10:00:00Z",
+                    "type": "ItemFinished",
+                    "data": {"folder": "projects", "item": "website/deploy.md", "type": "file",
+                             "action": "update", "error": null}
+                })
+            })
+            .collect();
+        Box::leak(serde_json::Value::from(events).to_string().into_boxed_str())
+    }
+
+    fn ok(body: &'static str) -> (&'static str, &'static str) {
+        ("200 OK", body)
+    }
+
+    /// The query of each `/rest/events` request, e.g. `since=30&timeout=60`
+    fn queries(requests: &mut UnboundedReceiver<RecordedRequest>) -> Vec<String> {
+        std::iter::from_fn(|| requests.try_recv().ok())
+            .map(|r| {
+                let path = r.line.split(' ').nth(1).unwrap_or("").to_string();
+                path.trim_start_matches("/rest/events?").to_string()
+            })
+            .collect()
+    }
+
+    fn ids(events: &[SyncthingEvent]) -> Vec<u64> {
+        events.iter().map(|e| e.id).collect()
+    }
+
+    #[tokio::test]
+    async fn test_restart_before_startup_resumes_from_zero() {
+        let (url, mut requests) =
+            spawn_recording_stub(vec![ok(events_json(&[32])), ok(events_json(&[1, 2]))]).await;
+        let mut poller = EventPoller::new(url, "k".to_string(), 475);
+
+        let events = poller.poll().await.unwrap();
+
+        assert_eq!(ids(&events), vec![1, 2]);
+        assert_eq!(poller.last_event_id, 2);
+        assert_eq!(
+            queries(&mut requests),
+            vec![LATEST_QUERY, "since=0&timeout=60"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_startup_without_restart_resumes_from_saved_id() {
+        let (url, mut requests) =
+            spawn_recording_stub(vec![ok(events_json(&[92])), ok(events_json(&[31, 32]))]).await;
+        let mut poller = EventPoller::new(url, "k".to_string(), 30);
+
+        let events = poller.poll().await.unwrap();
+
+        assert_eq!(ids(&events), vec![31, 32]);
+        assert_eq!(
+            queries(&mut requests),
+            vec![LATEST_QUERY, "since=30&timeout=60"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_poll_after_events_asks_for_nothing_else() {
+        let (url, mut requests) = spawn_recording_stub(vec![
+            ok(events_json(&[92])),
+            ok(events_json(&[31, 32])),
+            ok(events_json(&[33])),
+        ])
+        .await;
+        let mut poller = EventPoller::new(url, "k".to_string(), 30);
+
+        poller.poll().await.unwrap();
+        let events = poller.poll().await.unwrap();
+
+        assert_eq!(ids(&events), vec![33]);
+        assert_eq!(
+            queries(&mut requests),
+            vec![LATEST_QUERY, "since=30&timeout=60", "since=32&timeout=60"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restart_during_a_poll_resumes_from_zero() {
+        let (url, mut requests) = spawn_recording_stub(vec![
+            ok(events_json(&[40])),
+            (DROP_CONNECTION, ""),
+            ok(events_json(&[5])),
+            ok(events_json(&[1, 2])),
+        ])
+        .await;
+        let mut poller = EventPoller::new(url, "k".to_string(), 40);
+
+        assert!(poller.poll().await.is_err());
+        let events = poller.poll().await.unwrap();
+
+        assert_eq!(ids(&events), vec![1, 2]);
+        assert_eq!(
+            queries(&mut requests),
+            vec![
+                LATEST_QUERY,
+                "since=40&timeout=60",
+                LATEST_QUERY,
+                "since=0&timeout=60"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restart_after_an_empty_poll_resumes_from_zero() {
+        let (url, mut requests) = spawn_recording_stub(vec![
+            ok(events_json(&[40])),
+            ok("[]"),
+            ok(events_json(&[5])),
+            ok(events_json(&[1, 2])),
+        ])
+        .await;
+        let mut poller = EventPoller::new(url, "k".to_string(), 40);
+
+        assert!(poller.poll().await.unwrap().is_empty());
+        let events = poller.poll().await.unwrap();
+
+        assert_eq!(ids(&events), vec![1, 2]);
+        assert_eq!(
+            queries(&mut requests),
+            vec![
+                LATEST_QUERY,
+                "since=40&timeout=60",
+                LATEST_QUERY,
+                "since=0&timeout=60"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_quiet_polls_without_restart_keep_the_id() {
+        let (url, mut requests) = spawn_recording_stub(vec![
+            ok(events_json(&[5000])),
+            ok("[]"),
+            ok(events_json(&[5000])),
+            ok("[]"),
+        ])
+        .await;
+        let mut poller = EventPoller::new(url, "k".to_string(), 5000);
+
+        poller.poll().await.unwrap();
+        poller.poll().await.unwrap();
+
+        assert_eq!(
+            queries(&mut requests),
+            vec![
+                LATEST_QUERY,
+                "since=5000&timeout=60",
+                LATEST_QUERY,
+                "since=5000&timeout=60"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_failed_restart_check_is_retried() {
+        let (url, mut requests) = spawn_recording_stub(vec![
+            (DROP_CONNECTION, ""),
+            ok(events_json(&[5])),
+            ok(events_json(&[1, 2])),
+        ])
+        .await;
+        let mut poller = EventPoller::new(url, "k".to_string(), 30);
+
+        assert!(poller.poll().await.is_err());
+        let events = poller.poll().await.unwrap();
+
+        assert_eq!(ids(&events), vec![1, 2]);
+        assert_eq!(
+            queries(&mut requests),
+            vec![LATEST_QUERY, LATEST_QUERY, "since=0&timeout=60"]
+        );
     }
 }
