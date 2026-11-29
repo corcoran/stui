@@ -209,6 +209,11 @@ pub(crate) fn displayed_items(
 }
 
 pub(crate) fn folder_status(state: &str) -> crate::api::FolderStatus {
+    serde_json::from_value(folder_status_json(state)).expect("valid FolderStatus")
+}
+
+/// `/rest/db/status` reply for a folder in `state`, every count 0
+pub(crate) fn folder_status_json(state: &str) -> serde_json::Value {
     let mut json = serde_json::json!({});
     for key in [
         "sequence",
@@ -242,7 +247,18 @@ pub(crate) fn folder_status(state: &str) -> crate::api::FolderStatus {
         json[key] = serde_json::json!(0);
     }
     json["state"] = serde_json::json!(state);
-    serde_json::from_value(json).expect("valid FolderStatus")
+    json
+}
+
+pub(crate) fn system_status_ok() -> ApiResponse {
+    ApiResponse::SystemStatusResult {
+        status: Ok(crate::api::SystemStatus {
+            my_id: "MLCMR7B".to_string(),
+            uptime: 10,
+            start_time: String::new(),
+            tilde: None,
+        }),
+    }
 }
 
 pub(crate) fn status_result(folder: &str, state: &str) -> ApiResponse {

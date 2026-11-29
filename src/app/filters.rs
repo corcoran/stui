@@ -921,3 +921,267 @@ impl App {
         self.toggle_out_of_sync_filter();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::App;
+    use crate::services::api::{ApiRequest, Priority};
+    use crate::test_support::{create_test_app_with_api_rx, dir_item, file_item, view_folder_root};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    // ========================================
+    // SEARCH
+    // ========================================
+
+    /// Browsing the root of `media` (movies/, music/, notes.txt) with every listing cached:
+    /// movies/ holds jeff-cut.mkv and other.mkv, music/ holds song.mp3
+    fn browsing_media() -> (App, UnboundedReceiver<ApiRequest>) {
+        let (mut app, rx) = create_test_app_with_api_rx();
+        let root = vec![
+            dir_item("movies"),
+            dir_item("music"),
+            file_item("notes.txt"),
+        ];
+        let cache = &app.cache;
+        cache.save_browse_items("media", None, &root, 0).unwrap();
+        cache
+            .save_browse_items(
+                "media",
+                Some("movies/"),
+                &[file_item("jeff-cut.mkv"), file_item("other.mkv")],
+                0,
+            )
+            .unwrap();
+        cache
+            .save_browse_items("media", Some("music/"), &[file_item("song.mp3")], 0)
+            .unwrap();
+        view_folder_root(&mut app, "media", root);
+        (app, rx)
+    }
+
+    async fn press_with(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        crate::handlers::handle_key(app, KeyEvent::new(code, modifiers))
+            .await
+            .unwrap();
+    }
+
+    async fn press(app: &mut App, code: KeyCode) {
+        press_with(app, code, KeyModifiers::NONE).await;
+    }
+
+    /// Ctrl-F, then the query a character at a time
+    async fn search_for(app: &mut App, query: &str) {
+        press_with(app, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+        for c in query.chars() {
+            press(app, KeyCode::Char(c)).await;
+        }
+    }
+
+    /// Names shown at breadcrumb `level`, in order
+    fn shown(app: &App, level: usize) -> Vec<String> {
+        app.model.navigation.breadcrumb_trail[level]
+            .display_items()
+            .iter()
+            .map(|item| item.name.clone())
+            .collect()
+    }
+
+    fn selected(app: &App, level: usize) -> Option<String> {
+        app.model.navigation.breadcrumb_trail[level]
+            .selected_item()
+            .map(|item| item.name.clone())
+    }
+
+    /// Prefixes of the low-priority browse requests queued for the search
+    fn prefetched(rx: &mut UnboundedReceiver<ApiRequest>) -> Vec<String> {
+        let mut prefixes: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|req| match req {
+                ApiRequest::BrowseFolder {
+                    prefix: Some(prefix),
+                    priority: Priority::Low,
+                    ..
+                } => Some(prefix),
+                _ => None,
+            })
+            .collect();
+        prefixes.sort();
+        prefixes
+    }
+
+    #[tokio::test]
+    async fn test_search_shows_matches_and_directories_holding_them() {
+        let (mut app, _rx) = browsing_media();
+
+        search_for(&mut app, "jeff").await;
+
+        assert_eq!(shown(&app, 0), vec!["movies"]);
+    }
+
+    #[tokio::test]
+    async fn test_search_matches_files_at_this_level() {
+        let (mut app, _rx) = browsing_media();
+
+        search_for(&mut app, "notes").await;
+
+        assert_eq!(shown(&app, 0), vec!["notes.txt"]);
+    }
+
+    #[tokio::test]
+    async fn test_search_without_matches_shows_nothing() {
+        let (mut app, _rx) = browsing_media();
+
+        search_for(&mut app, "zzz").await;
+
+        assert!(shown(&app, 0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_one_character_does_not_filter() {
+        let (mut app, _rx) = browsing_media();
+
+        search_for(&mut app, "j").await;
+
+        assert_eq!(shown(&app, 0), vec!["movies", "music", "notes.txt"]);
+    }
+
+    #[tokio::test]
+    async fn test_second_character_prefetches_subdirectories() {
+        let (mut app, mut rx) = browsing_media();
+
+        search_for(&mut app, "j").await;
+        assert!(prefetched(&mut rx).is_empty());
+        press(&mut app, KeyCode::Char('e')).await;
+
+        assert_eq!(prefetched(&mut rx), vec!["movies/", "music/"]);
+    }
+
+    #[tokio::test]
+    async fn test_filter_keeps_the_selected_item_when_still_shown() {
+        let (mut app, _rx) = browsing_media();
+        app.model.navigation.breadcrumb_trail[0].selected_index = Some(2);
+        assert_eq!(selected(&app, 0).as_deref(), Some("notes.txt"));
+
+        // "es" is in movies and notes.txt
+        search_for(&mut app, "es").await;
+
+        assert_eq!(shown(&app, 0), vec!["movies", "notes.txt"]);
+        assert_eq!(selected(&app, 0).as_deref(), Some("notes.txt"));
+    }
+
+    #[tokio::test]
+    async fn test_backspace_to_empty_ends_the_search() {
+        let (mut app, _rx) = browsing_media();
+        search_for(&mut app, "je").await;
+        assert_eq!(shown(&app, 0), vec!["movies"]);
+
+        press(&mut app, KeyCode::Backspace).await;
+        press(&mut app, KeyCode::Backspace).await;
+
+        assert!(!app.model.ui.search_mode);
+        assert_eq!(shown(&app, 0), vec!["movies", "music", "notes.txt"]);
+    }
+
+    #[tokio::test]
+    async fn test_enter_keeps_the_filter_and_ends_typing() {
+        let (mut app, _rx) = browsing_media();
+        search_for(&mut app, "jeff").await;
+
+        press(&mut app, KeyCode::Enter).await;
+        press(&mut app, KeyCode::Char('x')).await;
+
+        assert!(!app.model.ui.search_mode);
+        assert_eq!(app.model.ui.search_query, "jeff");
+        assert_eq!(shown(&app, 0), vec!["movies"]);
+    }
+
+    #[tokio::test]
+    async fn test_search_without_cached_listings_filters_only_this_level() {
+        let (mut app, _rx) = create_test_app_with_api_rx();
+        view_folder_root(
+            &mut app,
+            "media",
+            vec![dir_item("movies"), file_item("notes.txt")],
+        );
+
+        search_for(&mut app, "notes").await;
+        assert_eq!(shown(&app, 0), vec!["notes.txt"]);
+
+        press(&mut app, KeyCode::Backspace).await;
+        for c in "zzz".chars() {
+            press(&mut app, KeyCode::Char(c)).await;
+        }
+        assert!(shown(&app, 0).is_empty());
+    }
+
+    // ========================================
+    // SEARCH WHILE NAVIGATING
+    // ========================================
+
+    /// Search "jeff" at the root and drill into movies/
+    async fn searched_into_movies() -> (App, UnboundedReceiver<ApiRequest>) {
+        let (mut app, rx) = browsing_media();
+        search_for(&mut app, "jeff").await;
+        press(&mut app, KeyCode::Enter).await;
+        assert_eq!(selected(&app, 0).as_deref(), Some("movies"));
+        press(&mut app, KeyCode::Right).await;
+        assert_eq!(app.model.navigation.focus_level, 2);
+        (app, rx)
+    }
+
+    #[tokio::test]
+    async fn test_entering_a_directory_keeps_the_search() {
+        let (app, _rx) = searched_into_movies().await;
+
+        assert_eq!(shown(&app, 1), vec!["jeff-cut.mkv"]);
+    }
+
+    #[tokio::test]
+    async fn test_backing_out_to_where_the_search_started_keeps_it() {
+        let (mut app, _rx) = searched_into_movies().await;
+
+        press(&mut app, KeyCode::Left).await;
+
+        assert_eq!(app.model.navigation.focus_level, 1);
+        assert_eq!(app.model.ui.search_query, "jeff");
+        assert_eq!(shown(&app, 0), vec!["movies"]);
+    }
+
+    #[tokio::test]
+    async fn test_backing_out_past_where_the_search_started_clears_it() {
+        let (mut app, _rx) = searched_into_movies().await;
+
+        press(&mut app, KeyCode::Left).await;
+        press(&mut app, KeyCode::Left).await;
+
+        assert_eq!(app.model.navigation.focus_level, 0);
+        assert!(app.model.ui.search_query.is_empty());
+        assert_eq!(shown(&app, 0), vec!["movies", "music", "notes.txt"]);
+    }
+
+    #[tokio::test]
+    async fn test_search_started_in_a_subdirectory_clears_when_leaving_it() {
+        let (mut app, _rx) = browsing_media();
+        press(&mut app, KeyCode::Right).await;
+        assert_eq!(app.model.navigation.focus_level, 2);
+        search_for(&mut app, "jeff").await;
+        press(&mut app, KeyCode::Enter).await;
+
+        press(&mut app, KeyCode::Left).await;
+
+        assert_eq!(app.model.navigation.focus_level, 1);
+        assert!(app.model.ui.search_query.is_empty());
+        assert_eq!(shown(&app, 0), vec!["movies", "music", "notes.txt"]);
+    }
+
+    #[tokio::test]
+    async fn test_esc_clears_the_search_on_every_level() {
+        let (mut app, _rx) = searched_into_movies().await;
+
+        press(&mut app, KeyCode::Esc).await;
+
+        assert!(app.model.ui.search_query.is_empty());
+        assert_eq!(shown(&app, 0), vec!["movies", "music", "notes.txt"]);
+        assert_eq!(shown(&app, 1), vec!["jeff-cut.mkv", "other.mkv"]);
+    }
+}

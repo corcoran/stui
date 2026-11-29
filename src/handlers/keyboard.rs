@@ -1935,3 +1935,253 @@ fn toast_open_outcome(
         OpenOutcome::NothingToOpen | OpenOutcome::QueuedInTerminal => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::App;
+    use crate::DisplayMode;
+    use crate::test_support::{create_test_app, dir_item, file_item, view_folder_root};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    async fn press_with(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        super::handle_key(app, KeyEvent::new(code, modifiers))
+            .await
+            .unwrap();
+    }
+
+    async fn press(app: &mut App, code: KeyCode) {
+        press_with(app, code, KeyModifiers::NONE).await;
+    }
+
+    // ========================================
+    // DISPLAY MODE
+    // ========================================
+
+    #[tokio::test]
+    async fn test_t_cycles_what_rows_show() {
+        let mut app = create_test_app();
+        view_folder_root(&mut app, "media", vec![file_item("a.txt")]);
+        app.model.ui.display_mode = DisplayMode::Off;
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('t')).await;
+            seen.push(app.model.ui.display_mode);
+        }
+
+        assert_eq!(
+            seen,
+            vec![
+                DisplayMode::TimestampOnly,
+                DisplayMode::TimestampAndSize,
+                DisplayMode::Off
+            ]
+        );
+    }
+
+    // ========================================
+    // NAVIGATION KEYS
+    // ========================================
+
+    /// Folder list with `media` selected; its root (movies/, a.txt) and movies/ (b.txt) are
+    /// cached
+    fn folder_list(vim: bool) -> App {
+        let mut app = create_test_app();
+        let folder: crate::api::Folder = serde_json::from_value(serde_json::json!({
+            "id": "media", "label": "media", "path": "/data/media", "paused": false,
+            "type": "sendreceive"
+        }))
+        .unwrap();
+        app.model.set_folders(vec![folder]);
+        app.model.navigation.folders_state_selection = Some(0);
+        app.cache
+            .save_browse_items("media", None, &[dir_item("movies"), file_item("a.txt")], 0)
+            .unwrap();
+        app.cache
+            .save_browse_items("media", Some("movies/"), &[file_item("b.txt")], 0)
+            .unwrap();
+        app.model.ui.vim_mode = vim;
+        app
+    }
+
+    fn select(app: &mut App, name: &str) {
+        let level = &mut app.model.navigation.breadcrumb_trail[0];
+        level.selected_index = level.display_items().iter().position(|i| i.name == name);
+    }
+
+    #[tokio::test]
+    async fn test_right_in_the_folder_list_enters_the_folder() {
+        let mut app = folder_list(false);
+
+        press(&mut app, KeyCode::Right).await;
+
+        assert_eq!(app.model.navigation.focus_level, 1);
+        assert_eq!(app.model.navigation.breadcrumb_trail[0].folder_id, "media");
+    }
+
+    #[tokio::test]
+    async fn test_vim_l_in_the_folder_list_enters_the_folder() {
+        let mut app = folder_list(true);
+
+        press(&mut app, KeyCode::Char('l')).await;
+
+        assert_eq!(app.model.navigation.focus_level, 1);
+        assert_eq!(app.model.navigation.breadcrumb_trail[0].folder_id, "media");
+    }
+
+    #[tokio::test]
+    async fn test_vim_l_on_a_directory_enters_it() {
+        let mut app = folder_list(true);
+        press(&mut app, KeyCode::Char('l')).await;
+        select(&mut app, "movies");
+
+        press(&mut app, KeyCode::Char('l')).await;
+
+        assert_eq!(app.model.navigation.focus_level, 2);
+        assert_eq!(
+            app.model.navigation.breadcrumb_trail[1].prefix.as_deref(),
+            Some("movies/")
+        );
+    }
+
+    /// Unlike Right and Enter, which preview a file
+    #[tokio::test]
+    async fn test_vim_l_on_a_file_does_nothing() {
+        let mut app = folder_list(true);
+        press(&mut app, KeyCode::Char('l')).await;
+        select(&mut app, "a.txt");
+
+        press(&mut app, KeyCode::Char('l')).await;
+
+        assert_eq!(app.model.navigation.focus_level, 1);
+        assert!(app.model.ui.file_info_popup.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_vim_h_goes_back() {
+        let mut app = folder_list(true);
+        press(&mut app, KeyCode::Char('l')).await;
+
+        press(&mut app, KeyCode::Char('h')).await;
+
+        assert_eq!(app.model.navigation.focus_level, 0);
+    }
+
+    #[tokio::test]
+    async fn test_h_and_l_navigate_only_in_vim_mode() {
+        let mut app = folder_list(false);
+
+        press(&mut app, KeyCode::Char('l')).await;
+        assert_eq!(app.model.navigation.focus_level, 0);
+
+        press(&mut app, KeyCode::Right).await;
+        press(&mut app, KeyCode::Char('h')).await;
+        assert_eq!(app.model.navigation.focus_level, 1);
+    }
+
+    #[tokio::test]
+    async fn test_vim_ctrl_f_and_ctrl_b_page_through_the_list() {
+        let mut app = create_test_app();
+        app.model.ui.vim_mode = true;
+        let items = (0..60).map(|n| file_item(&format!("f{n:02}"))).collect();
+        view_folder_root(&mut app, "media", items);
+
+        press_with(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+        assert_eq!(
+            app.model.navigation.breadcrumb_trail[0].selected_index,
+            Some(40)
+        );
+
+        press_with(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL).await;
+        assert_eq!(
+            app.model.navigation.breadcrumb_trail[0].selected_index,
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_slash_starts_a_search_only_in_vim_mode() {
+        let mut app = create_test_app();
+        view_folder_root(&mut app, "media", vec![file_item("a.txt")]);
+
+        press(&mut app, KeyCode::Char('/')).await;
+        assert!(!app.model.ui.search_mode);
+
+        app.model.ui.vim_mode = true;
+        press(&mut app, KeyCode::Char('/')).await;
+        assert!(app.model.ui.search_mode);
+    }
+
+    // ========================================
+    // SETUP HELP
+    // ========================================
+
+    fn showing_setup_help() -> App {
+        let mut app = create_test_app();
+        app.model.ui.show_setup_help = true;
+        app.model.ui.config_path = "/home/u/.config/stui/config.yaml".to_string();
+        app
+    }
+
+    #[tokio::test]
+    async fn test_setup_help_capital_c_copies_the_config_path() {
+        let mut app = showing_setup_help();
+
+        press(&mut app, KeyCode::Char('C')).await;
+
+        assert_eq!(
+            app.model.ui.terminal_requests,
+            vec![crate::model::TerminalRequest::Copy(
+                "/home/u/.config/stui/config.yaml".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_setup_help_capital_q_quits() {
+        let mut app = showing_setup_help();
+
+        press(&mut app, KeyCode::Char('Q')).await;
+
+        assert!(app.model.ui.should_quit);
+    }
+
+    #[tokio::test]
+    async fn test_setup_help_ignores_other_keys() {
+        let mut app = showing_setup_help();
+        let mode = app.model.ui.display_mode;
+
+        press(&mut app, KeyCode::Char('t')).await;
+        press(&mut app, KeyCode::Char('p')).await;
+
+        assert_eq!(app.model.ui.display_mode, mode);
+        assert!(app.model.ui.show_setup_help);
+        assert!(!app.model.ui.should_quit);
+        assert!(app.model.ui.terminal_requests.is_empty());
+    }
+
+    // ========================================
+    // CONFIRMATIONS
+    // ========================================
+
+    #[tokio::test]
+    async fn test_capital_y_confirms() {
+        let dir = std::env::temp_dir().join(format!("stui-capital-y-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let mut app = create_test_app();
+        app.model.ui.confirm_action = Some(crate::model::ConfirmAction::Delete {
+            path: file.display().to_string(),
+            name: "a.txt".to_string(),
+            is_dir: false,
+        });
+
+        press(&mut app, KeyCode::Char('Y')).await;
+        let deleted = !file.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(deleted);
+        assert_eq!(app.model.ui.confirm_action, None);
+    }
+}

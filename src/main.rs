@@ -534,7 +534,7 @@ impl App {
             undelete_rx,
             last_db_flush: Instant::now(),
             last_reconnect_attempt: Instant::now(),
-            reconnect_delay: Duration::from_secs(5), // Start with 5s
+            reconnect_delay: logic::reconnect::FIRST_RETRY_DELAY,
             pending_sync_state_writes: Vec::new(),
             image_state_map: HashMap::new(),
         };
@@ -997,8 +997,6 @@ async fn run_app<B: ratatui::backend::Backend + std::io::Write>(
 where
     B::Error: Send + Sync + 'static,
 {
-    let mut last_stats_update = Instant::now();
-
     loop {
         if run_terminal_requests(terminal, app)? {
             // The program may have edited the previewed file
@@ -1050,21 +1048,7 @@ where
             app.flush_pending_db_writes();
         }
 
-        // Process cache invalidation messages from event listener (non-blocking)
-        // Throttle to max 50 events per frame to prevent UI freezing during bulk syncs
-        let mut events_processed = 0;
-        const MAX_EVENTS_PER_FRAME: usize = 50;
-
-        while let Ok(invalidation) = app.invalidation_rx.try_recv() {
-            app.handle_cache_invalidation(invalidation);
-            events_processed += 1;
-
-            if events_processed >= MAX_EVENTS_PER_FRAME {
-                // Stop processing events this frame, continue next frame
-                // This keeps UI responsive during event floods (hundreds of ItemStarted/ItemFinished)
-                break;
-            }
-        }
+        app.process_invalidations();
 
         // Process event ID updates from event listener (non-blocking)
         while let Ok(event_id) = app.event_id_rx.try_recv() {
@@ -1076,209 +1060,24 @@ where
             handlers::undelete::handle_undelete_done(app, done);
         }
 
-        // Process image updates from background loading tasks (non-blocking)
         while let Ok((image_key, image_state)) = app.image_update_rx.try_recv() {
-            // Store image state in runtime map (ImagePreviewState is not Clone, so kept separate from Model)
-            app.image_state_map.insert(image_key.clone(), image_state);
-
-            // Update popup if it's still showing the same file and version
-            if let Some(ref mut popup_state) = app.model.ui.file_info_popup
-                && popup_state.image_key() == image_key
-            {
-                log_debug(&format!("Updating image state for {}", image_key));
-
-                // Update file_content based on image state
-                if let Some(img_state) = app.image_state_map.get(&image_key) {
-                    match img_state {
-                        ImagePreviewState::Ready { .. } => {
-                            popup_state.file_content =
-                                Ok("[Image preview - see right panel]".to_string());
-                        }
-                        ImagePreviewState::Failed { .. } => {
-                            popup_state.file_content = Err("Image preview unavailable".to_string());
-                        }
-                        _ => {}
-                    }
-                    popup_state.rendered_rows = None;
-                }
-            }
+            app.apply_image_update(image_key, image_state);
         }
 
-        // NOTE: Removed periodic status polling - we now rely on events for cache invalidation
-        // Status updates now only happen:
-        // 1. On app startup (initial load)
-        // 2. After user-initiated rescan (to get updated sequence)
-
-        // Background reconnection: Attempt to reconnect when disconnected or connecting
-        // Uses exponential backoff: 5s -> 10s -> 20s -> 40s -> 60s (capped)
-        if matches!(
-            app.model.syncthing.connection_state,
-            model::syncthing::ConnectionState::Disconnected { .. }
-                | model::syncthing::ConnectionState::Connecting { .. }
-        ) {
-            if app.last_reconnect_attempt.elapsed() >= app.reconnect_delay {
-                crate::log_debug(&format!(
-                    "DEBUG [Background Reconnection]: Attempting to reconnect (delay: {:?})...",
-                    app.reconnect_delay
-                ));
-
-                // Calculate next delay BEFORE updating state (so UI shows correct next retry time)
-                let next_delay = std::cmp::min(app.reconnect_delay * 2, Duration::from_secs(60));
-
-                // Update state to show we're attempting
-                if let model::syncthing::ConnectionState::Disconnected { message, .. } =
-                    &app.model.syncthing.connection_state
-                {
-                    app.model.syncthing.connection_state =
-                        model::syncthing::ConnectionState::Connecting {
-                            attempt: 1,
-                            last_error: Some(message.clone()),
-                            next_retry_secs: next_delay.as_secs(),
-                        };
-                } else if let model::syncthing::ConnectionState::Connecting {
-                    attempt,
-                    last_error,
-                    ..
-                } = &app.model.syncthing.connection_state
-                {
-                    let new_attempt = attempt + 1;
-                    app.model.syncthing.connection_state =
-                        model::syncthing::ConnectionState::Connecting {
-                            attempt: new_attempt,
-                            last_error: last_error.clone(),
-                            next_retry_secs: next_delay.as_secs(),
-                        };
-                }
-
-                // Try to refresh folder statuses to test connection
-                app.refresh_folder_statuses_nonblocking();
-                app.last_reconnect_attempt = Instant::now();
-
-                // Update reconnect delay for next attempt
-                app.reconnect_delay = next_delay;
-            }
-        } else {
-            // Connected - reset reconnect delay for next disconnection
-            app.reconnect_delay = Duration::from_secs(5);
-        }
-
-        // Check if we need to fetch folders after reconnection
-        if app.model.ui.needs_folder_refresh {
-            app.model.ui.needs_folder_refresh = false;
-            if let Ok(version) = app.client.get_version().await {
-                app.model.syncthing.version = Some(version);
-            }
-            match app.client.get_folders().await {
-                Ok(folders) => {
-                    let _ = app.cache.save_folders(&folders);
-                    app.model.set_folders(folders);
-
-                    // If we now have folders, load their statuses and select first one
-                    if !app.model.syncthing.folders.is_empty() {
-                        app.model.navigation.folders_state_selection = Some(0);
-                        app.load_folder_statuses().await;
-                        let _ = app.load_root_level(true).await;
-                        app.model.ui.show_setup_help = false;
-                    } else {
-                        log_debug("WARNING: Fetched 0 folders after reconnection");
-                    }
-                }
-                Err(e) => {
-                    log_debug(&format!(
-                        "Failed to fetch folders after reconnection: {}",
-                        e
-                    ));
-                }
-            }
-        }
-
+        app.tick_reconnect(Instant::now());
+        app.refetch_folders_after_reconnect().await;
         app.refresh_folder_config().await;
         app.poll_system_log();
         app.poll_folder_versions(std::time::Instant::now());
         app.load_pending_preview_entry().await;
         app.load_pending_preview_details().await;
 
-        // Refresh device/system status periodically (less frequently than folder stats)
-        // System status every 30 seconds, connection stats every 2-3 seconds
-        if app.last_system_status_update.elapsed() >= std::time::Duration::from_secs(30) {
-            let _ = app.api_tx.send(services::api::ApiRequest::GetSystemStatus);
-            app.refresh_device_count().await;
-            app.last_system_status_update = Instant::now();
-        }
+        app.tick_system_status(Instant::now()).await;
+        app.tick_connection_stats(Instant::now());
 
-        if app.last_connection_stats_fetch.elapsed() >= std::time::Duration::from_millis(5000) {
-            let _ = app
-                .api_tx
-                .send(services::api::ApiRequest::GetConnectionStats);
-            app.last_connection_stats_fetch = Instant::now();
-        }
+        app.tick_status_poll(Instant::now());
 
-        // Poll folders in transient states (scanning, syncing, cleaning, ...)
-        // These states don't generate file change events, so we need periodic polling
-        // Check every 2 seconds to catch state transitions
-        if app.last_status_update.elapsed() >= std::time::Duration::from_millis(2000) {
-            for (folder_id, status) in &app.model.syncthing.folder_statuses {
-                if logic::folder::is_transient_state(&status.state) {
-                    crate::log_debug(&format!(
-                        "DEBUG [Transient State Poll]: Polling folder '{}' in state '{}'",
-                        folder_id, status.state
-                    ));
-                    let _ = app.api_tx.send(services::api::ApiRequest::GetFolderStatus {
-                        folder_id: folder_id.clone(),
-                        requested_at: std::time::Instant::now(),
-                    });
-                }
-            }
-            app.tick_need_walks();
-            app.last_status_update = Instant::now();
-        }
-
-        // Update UI periodically for live stats (uptime, transfer rates)
-        if last_stats_update.elapsed() >= std::time::Duration::from_secs(1) {
-            last_stats_update = Instant::now();
-        }
-
-        // Only run prefetch operations when user has been idle for 300ms
-        // This prevents blocking keyboard input and reduces CPU usage
-        let idle_time = app.model.performance.last_user_action.elapsed();
-        if idle_time >= std::time::Duration::from_millis(300) {
-            app.expire_pending(Instant::now());
-
-            // Flush pending writes before idle operations
-            app.flush_pending_db_writes();
-
-            // HIGHEST PRIORITY: If hovering over a directory, recursively discover all subdirectories
-            // and fetch their states (non-blocking, uses cache only)
-            app.prefetch_hovered_subdirectories(10, 15);
-
-            // Fetch directory metadata states for visible directories in current level
-            app.fetch_directory_states(10);
-
-            // Fetch selected item specifically (high priority for user interaction)
-            app.fetch_selected_item_sync_state();
-
-            // LOWEST PRIORITY: Batch fetch file sync states for visible files
-            app.batch_fetch_visible_sync_states(5);
-
-            // If search is active and we haven't updated recently, do a final update
-            // This ensures results appear after prefetch completes
-            if !app.model.ui.search_query.is_empty()
-                && app.model.ui.search_query.len() >= 2
-                && app
-                    .model
-                    .performance
-                    .last_search_filter_update
-                    .elapsed()
-                    .as_millis()
-                    >= 300
-            {
-                app.model.performance.last_search_filter_update = std::time::Instant::now();
-                app.apply_search_filter();
-            }
-
-            app.ensure_preview_need_index_if_idle();
-            app.tick_directory_states();
-        }
+        app.tick_idle(Instant::now());
 
         // Increased poll timeout from 100ms to 250ms to reduce CPU usage when idle
         if event::poll(std::time::Duration::from_millis(250))?

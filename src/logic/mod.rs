@@ -16,6 +16,7 @@
 //! - path: Path mapping and translation utilities
 //! - performance: Batching and performance optimizations
 //! - platform: Terminal detection for image previews
+//! - reconnect: Backoff between reconnect attempts
 //! - search: Search query matching and filtering
 //! - sorting: Comparison functions for sorting browse items
 //! - sync_states: Sync state priority and transitions
@@ -50,6 +51,7 @@ pub mod pending;
 pub mod performance;
 pub mod platform;
 pub mod preview_rows;
+pub mod reconnect;
 pub mod search;
 pub mod sorting;
 pub mod sync_states;

@@ -592,4 +592,244 @@ mod tests {
     fn test_nfo_with_nul_bytes_is_text() {
         assert_eq!(kind_of("release.nfo", b"ab\0cd"), FileKind::Text);
     }
+
+    // ========================================
+    // ACTIONS ON A FILTERED LIST
+    // ========================================
+
+    use crate::model::{ConfirmAction, TerminalRequest};
+    use crate::test_http::{RecordedRequest, spawn_routed_stub};
+    use crate::test_support::{create_test_app_at, file_item, view_folder_root};
+    use crossterm::event::KeyCode;
+
+    const FILES: [&str; 5] = ["a.txt", "b.txt", "jeff-1.txt", "jeff-2.txt", "z.txt"];
+
+    /// Folder directory on disk holding `FILES`, removed on drop
+    struct FolderDir(std::path::PathBuf);
+
+    impl FolderDir {
+        fn new(test: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("stui-filtered-{}-{}", test, std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in FILES {
+                std::fs::write(dir.join(name), b"x").unwrap();
+            }
+            FolderDir(dir)
+        }
+
+        fn has(&self, name: &str) -> bool {
+            self.0.join(name).exists()
+        }
+
+        fn path_of(&self, name: &str) -> String {
+            format!("{}/{}", self.0.display(), name)
+        }
+    }
+
+    impl Drop for FolderDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Browsing `dir` with a search showing only jeff-1.txt and jeff-2.txt, the second
+    /// selected. Index 1 of the full list is b.txt, so an action that ignores the filter hits
+    /// b.txt.
+    async fn app_with_filtered_selection(
+        dir: &FolderDir,
+    ) -> (
+        App,
+        tokio::sync::mpsc::UnboundedReceiver<services::api::ApiRequest>,
+        tokio::sync::mpsc::UnboundedReceiver<RecordedRequest>,
+    ) {
+        let (url, requests) =
+            spawn_routed_stub(vec![("/rest/db/ignores", r#"{"ignore":[]}"#.to_string())]).await;
+        let (mut app, rx) = create_test_app_at(&url);
+        view_folder_root(
+            &mut app,
+            "media",
+            FILES.iter().map(|n| file_item(n)).collect(),
+        );
+        let level = &mut app.model.navigation.breadcrumb_trail[0];
+        level.translated_base_path = dir.0.display().to_string();
+        level.filtered_items = Some(vec![file_item("jeff-1.txt"), file_item("jeff-2.txt")]);
+        level.selected_index = Some(1);
+        (app, rx, requests)
+    }
+
+    async fn press(app: &mut App, code: KeyCode) {
+        let key = crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        crate::handlers::handle_key(app, key).await.unwrap();
+    }
+
+    /// The pattern list of each ignore list posted to Syncthing
+    fn posted_ignores(
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<RecordedRequest>,
+    ) -> Vec<Vec<String>> {
+        std::iter::from_fn(|| requests.try_recv().ok())
+            .filter(|r| r.line.starts_with("POST /rest/db/ignores"))
+            .map(|r| {
+                let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+                serde_json::from_value(body["ignore"].clone()).unwrap()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_delete_on_filtered_list_deletes_the_visible_file() {
+        let dir = FolderDir::new("delete");
+        let (mut app, _rx, _requests) = app_with_filtered_selection(&dir).await;
+
+        press(&mut app, KeyCode::Char('d')).await;
+        assert!(matches!(
+            &app.model.ui.confirm_action,
+            Some(ConfirmAction::Delete { name, .. }) if name == "jeff-2.txt"
+        ));
+        press(&mut app, KeyCode::Char('y')).await;
+
+        assert!(!dir.has("jeff-2.txt"));
+        assert!(
+            dir.has("b.txt"),
+            "the file at the same index of the full list"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ignore_and_delete_on_filtered_list_targets_the_visible_file() {
+        let dir = FolderDir::new("ignore-delete");
+        let (mut app, _rx, mut requests) = app_with_filtered_selection(&dir).await;
+
+        press(&mut app, KeyCode::Char('I')).await;
+
+        assert_eq!(posted_ignores(&mut requests), vec![vec!["/jeff-2.txt"]]);
+        assert!(!dir.has("jeff-2.txt"));
+        assert!(dir.has("b.txt"));
+    }
+
+    #[tokio::test]
+    async fn test_ignore_on_filtered_list_ignores_the_visible_file() {
+        let dir = FolderDir::new("ignore");
+        let (mut app, _rx, mut requests) = app_with_filtered_selection(&dir).await;
+
+        press(&mut app, KeyCode::Char('i')).await;
+
+        assert_eq!(posted_ignores(&mut requests), vec![vec!["/jeff-2.txt"]]);
+    }
+
+    #[tokio::test]
+    async fn test_copy_on_filtered_list_copies_the_visible_path() {
+        let dir = FolderDir::new("copy");
+        let (mut app, _rx, _requests) = app_with_filtered_selection(&dir).await;
+
+        press(&mut app, KeyCode::Char('c')).await;
+
+        assert_eq!(
+            app.model.ui.terminal_requests,
+            vec![TerminalRequest::Copy(dir.path_of("jeff-2.txt"))]
+        );
+    }
+
+    // ========================================
+    // R: REVERT OR RESCAN
+    // ========================================
+
+    /// Browsing the root of `media`, whose status counts `local_changes` receive-only changes
+    async fn app_with_local_changes(
+        local_changes: u64,
+    ) -> (
+        App,
+        tokio::sync::mpsc::UnboundedReceiver<services::api::ApiRequest>,
+        tokio::sync::mpsc::UnboundedReceiver<RecordedRequest>,
+    ) {
+        let (url, requests) = spawn_routed_stub(vec![
+            (
+                "/rest/db/localchanged",
+                r#"{"files":[{"name":"notes.txt","deleted":false},{"name":"old.txt","deleted":true}],"page":1,"perpage":100}"#
+                    .to_string(),
+            ),
+            ("/rest/db/scan", String::new()),
+        ])
+        .await;
+        let (mut app, rx) = create_test_app_at(&url);
+        let folder: crate::api::Folder = serde_json::from_value(serde_json::json!({
+            "id": "media", "label": "media", "path": "/data/media", "paused": false,
+            "type": "receiveonly"
+        }))
+        .unwrap();
+        app.model.set_folders(vec![folder]);
+        let mut status = crate::test_support::folder_status("idle");
+        status.receive_only_total_items = local_changes;
+        app.model
+            .syncthing
+            .folder_statuses
+            .insert("media".to_string(), status);
+        view_folder_root(&mut app, "media", vec![file_item("notes.txt")]);
+        (app, rx, requests)
+    }
+
+    fn request_lines(
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<RecordedRequest>,
+    ) -> Vec<String> {
+        std::iter::from_fn(|| requests.try_recv().ok())
+            .map(|r| r.line)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_r_with_local_changes_asks_to_revert_them() {
+        let (mut app, _rx, _requests) = app_with_local_changes(2).await;
+
+        press(&mut app, KeyCode::Char('R')).await;
+
+        assert_eq!(
+            app.model.ui.confirm_action,
+            Some(ConfirmAction::Revert {
+                folder_id: "media".to_string(),
+                changed_files: vec![
+                    crate::api::LocalChangedFile {
+                        name: "notes.txt".to_string(),
+                        deleted: false
+                    },
+                    crate::api::LocalChangedFile {
+                        name: "old.txt".to_string(),
+                        deleted: true
+                    },
+                ],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_r_without_local_changes_rescans_the_folder() {
+        let (mut app, mut rx, mut requests) = app_with_local_changes(0).await;
+
+        press(&mut app, KeyCode::Char('R')).await;
+
+        assert_eq!(app.model.ui.confirm_action, None);
+        let lines = request_lines(&mut requests);
+        assert_eq!(lines.len(), 1, "{:?}", lines);
+        assert!(
+            lines[0].starts_with("POST /rest/db/scan?folder=media"),
+            "{:?}",
+            lines
+        );
+        let status_requests = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|req| {
+                matches!(req, services::api::ApiRequest::GetFolderStatus { folder_id, .. } if folder_id == "media")
+            })
+            .count();
+        assert_eq!(status_requests, 1);
+    }
+
+    #[tokio::test]
+    async fn test_r_in_the_folder_list_does_nothing() {
+        let (mut app, _rx, mut requests) = app_with_local_changes(2).await;
+        app.model.navigation.focus_level = 0;
+
+        press(&mut app, KeyCode::Char('R')).await;
+
+        assert_eq!(app.model.ui.confirm_action, None);
+        assert!(request_lines(&mut requests).is_empty());
+    }
 }

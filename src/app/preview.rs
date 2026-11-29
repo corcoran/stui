@@ -16,6 +16,27 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 impl App {
+    /// Store a loaded image under `key` and, when the preview shows that file and version,
+    /// replace its loading text
+    pub(crate) fn apply_image_update(&mut self, key: String, state: ImagePreviewState) {
+        if let Some(popup) = self.model.ui.file_info_popup.as_mut()
+            && popup.image_key() == key
+        {
+            log_debug(&format!("Updating image state for {}", key));
+            match &state {
+                ImagePreviewState::Ready { .. } => {
+                    popup.file_content = Ok("[Image preview - see right panel]".to_string());
+                }
+                ImagePreviewState::Failed { .. } => {
+                    popup.file_content = Err("Image preview unavailable".to_string());
+                }
+                ImagePreviewState::Loading => {}
+            }
+            popup.rendered_rows = None;
+        }
+        self.image_state_map.insert(key, state);
+    }
+
     /// Re-reads the previewed file, keeping the scroll position and raw view
     pub(crate) async fn reload_preview(&mut self) {
         let Some(popup) = self.model.ui.file_info_popup.clone() else {
@@ -903,5 +924,115 @@ mod tests {
             versioning: Default::default(),
         };
         assert_eq!(host_path(&map, &folder, "a.md"), "/home/u/sync/f/a.md");
+    }
+
+    // ========================================
+    // IMAGE UPDATES
+    // ========================================
+
+    const LOADING: &str = "Loading image preview...";
+
+    /// App previewing `photo.png` with its loading text already drawn
+    fn app_previewing_photo() -> App {
+        let mut app = crate::test_support::create_test_app();
+        app.model.ui.file_info_popup = Some(model::FileInfoPopupState {
+            folder_id: "f".to_string(),
+            file_path: "photo.png".to_string(),
+            browse_item: crate::test_support::file_item("photo.png"),
+            file_details: None,
+            file_content: Ok(LOADING.to_string()),
+            exists_on_disk: true,
+            is_binary: true,
+            is_image: true,
+            art: None,
+            archive: None,
+            gzip: None,
+            rendered_rows: Some(model::RenderedRows {
+                width: 40,
+                raw_view: false,
+                rows: Arc::new(vec![ratatui::text::Line::from(LOADING)]),
+            }),
+            scroll_offset: 0,
+            raw_view: false,
+            versions: None,
+            diff: None,
+            show_diff: true,
+        });
+        app
+    }
+
+    fn metadata() -> ImageMetadata {
+        ImageMetadata {
+            dimensions: Some((2, 2)),
+            format: Some("PNG".to_string()),
+            file_size: 70,
+        }
+    }
+
+    fn ready() -> ImagePreviewState {
+        let picker = ratatui_image::picker::Picker::halfblocks();
+        ImagePreviewState::Ready {
+            protocol: Box::new(picker.new_resize_protocol(image::DynamicImage::new_rgb8(2, 2))),
+            metadata: metadata(),
+        }
+    }
+
+    fn popup(app: &App) -> &model::FileInfoPopupState {
+        app.model.ui.file_info_popup.as_ref().unwrap()
+    }
+
+    #[test]
+    fn test_loaded_image_replaces_loading_text_and_its_rows() {
+        let mut app = app_previewing_photo();
+
+        app.apply_image_update("photo.png".to_string(), ready());
+
+        assert!(matches!(
+            app.image_state_map.get("photo.png"),
+            Some(ImagePreviewState::Ready { .. })
+        ));
+        let popup = popup(&app);
+        assert!(matches!(&popup.file_content, Ok(text) if text != LOADING));
+        assert!(
+            popup.rendered_rows.is_none(),
+            "rows of the loading text must not stay on screen"
+        );
+    }
+
+    #[test]
+    fn test_failed_image_shows_an_error_instead_of_loading_text() {
+        let mut app = app_previewing_photo();
+
+        app.apply_image_update(
+            "photo.png".to_string(),
+            ImagePreviewState::Failed {
+                metadata: metadata(),
+            },
+        );
+
+        let popup = popup(&app);
+        assert!(popup.file_content.is_err());
+        assert!(popup.rendered_rows.is_none());
+    }
+
+    #[test]
+    fn test_image_for_another_file_is_kept_but_leaves_the_preview_alone() {
+        let mut app = app_previewing_photo();
+
+        app.apply_image_update("other.png".to_string(), ready());
+
+        assert!(app.image_state_map.contains_key("other.png"));
+        let popup = popup(&app);
+        assert_eq!(popup.file_content.as_deref(), Ok(LOADING));
+        assert!(popup.rendered_rows.is_some());
+    }
+
+    #[test]
+    fn test_image_without_a_preview_is_kept() {
+        let mut app = crate::test_support::create_test_app();
+
+        app.apply_image_update("photo.png".to_string(), ready());
+
+        assert!(app.image_state_map.contains_key("photo.png"));
     }
 }

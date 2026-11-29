@@ -3108,6 +3108,22 @@ mod tests {
     }
 
     #[test]
+    fn test_status_poll_tick_restarts_changed_walk() {
+        let (mut app, mut rx, generation) = app_paging_media(5);
+        finish_media_walk(&mut app, generation, 10);
+        handle_cache_invalidation(&mut app, item_finished("media", "a"));
+        let_restart_interval_pass(&mut app, "media");
+        need_page_requests(&mut rx);
+        let start = std::time::Instant::now();
+        app.last_status_update = start;
+
+        app.tick_status_poll(start + crate::app::main_loop::STATUS_POLL_INTERVAL);
+
+        let restarts: Vec<u32> = need_page_requests(&mut rx).iter().map(|r| r.page).collect();
+        assert_eq!(restarts, vec![1]);
+    }
+
+    #[test]
     fn test_done_walk_rows_outlive_ttl() {
         let (mut app, mut rx, generation) = app_paging_media(5);
         finish_media_walk(&mut app, generation, 10);
@@ -3179,6 +3195,42 @@ mod tests {
         );
 
         assert_eq!(filtered_names(&app), vec!["movies"]);
+    }
+
+    #[tokio::test]
+    async fn test_filter_applies_to_directory_entered_while_on() {
+        let (mut app, mut rx) = create_test_app_with_api_rx();
+        view_folder_root(&mut app, "media", vec![dir_item("movies"), file_item("x")]);
+        app.model
+            .syncthing
+            .folder_statuses
+            .insert("media".to_string(), status_with_need(10, 1));
+        app.cache
+            .save_browse_items(
+                "media",
+                Some("movies/"),
+                &[file_item("a.mkv"), file_item("b.mkv")],
+                10,
+            )
+            .unwrap();
+        app.toggle_out_of_sync_filter();
+        let generation = need_page_requests(&mut rx)[0].generation;
+        handle_api_response(
+            &mut app,
+            need_files_page("media", generation, 10, 1, 1000, &["movies/a.mkv"]),
+        );
+        app.model.navigation.breadcrumb_trail[0].selected_index = Some(0);
+
+        app.enter_directory().await.unwrap();
+
+        assert_eq!(app.model.navigation.focus_level, 2);
+        assert!(app.model.ui.out_of_sync_filter.is_some());
+        let shown: Vec<&str> = app.model.navigation.breadcrumb_trail[1]
+            .display_items()
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect();
+        assert_eq!(shown, vec!["a.mkv"]);
     }
 
     #[test]
@@ -4209,16 +4261,7 @@ mod tests {
     // VERSION ON RECONNECT
     // ========================================
 
-    fn system_status_ok() -> crate::services::api::ApiResponse {
-        crate::services::api::ApiResponse::SystemStatusResult {
-            status: Ok(crate::api::SystemStatus {
-                my_id: "MLCMR7B".to_string(),
-                uptime: 10,
-                start_time: String::new(),
-                tilde: None,
-            }),
-        }
-    }
+    use crate::test_support::system_status_ok;
 
     fn version_requested(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::services::api::ApiRequest>,
