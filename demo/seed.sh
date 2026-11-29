@@ -253,14 +253,15 @@ versions_saved() {
             and has("archive/report-q1.md") and has("archive/report-q2.md")' >/dev/null
 }
 
-# deploy_edit: a fresh NAS-side edit, so it tops the Projects update history
-# and the activity feed. Call after stui has started.
+# deploy_edit [TIMEOUT_S]: a fresh NAS-side edit, so it tops the Projects update history
+# and the activity feed. Call after stui has started. Waits up to TIMEOUT_S (default 120)
+# for the laptop to receive it.
 deploy_edit() {
     local f="$NAS_DATA/Projects/website/deploy.md"
     echo "3. purge the CDN cache" >> "$f"
     touch "$f"
     api nas POST "/rest/db/scan?folder=projects" >/dev/null
-    wait_for 120 "laptop has deploy.md edit" deploy_synced
+    wait_for "${1:-120}" "laptop has deploy.md edit" deploy_synced
 }
 
 deploy_synced() {

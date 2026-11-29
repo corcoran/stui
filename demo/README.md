@@ -68,6 +68,52 @@ demo/down.sh
 
 Compare for the intended change and for anything else that moved.
 
+## Behavior checks
+
+Changes to event handling, status polling or reconnecting show only after Syncthing does something, and the screen can look right while stui has stopped listening. Check what stui received in its debug log against what the node reports.
+
+Debug builds do for both sides. They are about 270 MB each, so keep them under `target/`:
+
+```bash
+git worktree add --detach target/before HEAD      # or the commit before yours
+cargo build --manifest-path target/before/Cargo.toml --target-dir target
+mkdir -p target/check && cp target/debug/stui target/check/stui-before
+git worktree remove target/before
+touch src/main.rs && cargo build && cp target/debug/stui target/check/stui-after
+grep -c -a 'a string only the new code has' target/check/stui-after
+```
+
+Without the `touch`, Cargo can treat the working tree's build as fresh and leave the old binary in `target/debug/stui`. The `grep` confirms which code each binary holds.
+
+```bash
+demo/up.sh
+bash -c 'source demo/lib.sh; source demo/session.sh; source demo/seed.sh
+  ASSETS="$RUN/shots"; session_start
+  STUI_BIN="$PWD/target/check/stui-after" STUI_DEBUG_DIR="$RUN/check-after" stui_start
+  key j j                                       # select Projects: its activity shows the edit
+  log="$RUN/check-after/tmp/stui-debug.log"
+  mark=$(wc -l < "$log")                        # read only what follows the action
+  api laptop POST /rest/system/restart >/dev/null
+  sleep 3; wait_for 60 "laptop api back" node_up laptop
+  deploy_edit 300; pause 20; shot after-restart
+  tail -n +"$((mark + 1))" "$log" | grep -c "type=ItemFinished.*deploy.md"
+  stui_stop; session_stop'
+demo/down.sh                                    # deletes demo/.run: copy out logs and shots first
+```
+
+Run the same session with `stui-before` and its own `STUI_DEBUG_DIR`. Each debug dir has its own cache, so a run starts without a saved event ID and reads the events Syncthing still holds.
+
+| Debug log line | Means |
+|---|---|
+| `DEBUG [EVENT]: id=N type=T data=...` | stui received event N |
+| `DEBUG [EVENT LISTENER]: Polling .../rest/events?since=N` | where stui is reading from. Compare `api laptop GET '/rest/events?limit=1&timeout=1' \| jq '.[0].id'` |
+| `Syncthing restarted (latest event ..., last seen ...)` | stui saw a restart and resumed from 0 |
+| `State of folder=X changed, refetching its status` | a state change of a folder stui thought settled |
+
+- Syncthing numbers events from 1 again after a restart
+- After a laptop restart, an edit can take about 3 minutes to arrive while Media is transferring, so `deploy_edit` takes a longer timeout
+- The restart puts Media in error for a moment while the laptop reconnects to the nas, which checks how stui shows a folder recovering
+
 ## Helpers
 
 From `lib.sh` and `session.sh`, after `source`-ing both:
@@ -75,7 +121,7 @@ From `lib.sh` and `session.sh`, after `source`-ing both:
 | Helper | Does |
 |---|---|
 | `session_start` / `session_stop` | Headless sway on a private `XDG_RUNTIME_DIR`. Never attaches to your desktop |
-| `stui_start` / `stui_stop` | kitty running `$STUI_BIN` (default `target/release/stui`) with the demo config and cache |
+| `stui_start` / `stui_stop` | kitty running `$STUI_BIN` (default `target/release/stui`) with the demo config and cache. With `STUI_DEBUG_DIR` set: `--debug`, the log in `$STUI_DEBUG_DIR/tmp/stui-debug.log` and the cache in `$STUI_DEBUG_DIR/cache` |
 | `key k1 k2 ...` | Send kitty key names (`enter`, `escape`, `down`, `left`, `j`, `g`), 0.15s apart |
 | `type_text "str"` | Type characters one at a time |
 | `pause SECS` | Wait |
@@ -98,7 +144,7 @@ Run each session inside a single `bash -c`. Background processes (sway, kitty, w
 | Projects | Synced, with Simple versioning (keep 5): `website/index.md` has 2 saved versions and `notes/ideas.md` is deleted with 1, and the folder `archive/` (two reports) is deleted, so it shows as a 👻 folder. `notes/scratch.txt` is ignored but on disk, and `website/build.log` is ignored and deleted. `website/access.log.gz` and `website/stats.json.gz` are plain gzip |
 | Vault | Paused |
 
-`seed.sh` backdates files and directories over the past few weeks. `deploy_edit` changes `Projects/website/deploy.md` on the nas and waits for the laptop to receive it, which puts a fresh entry at the top of the update history.
+`seed.sh` backdates files and directories over the past few weeks. `deploy_edit [SECS]` changes `Projects/website/deploy.md` on the nas and waits up to SECS (default 120) for the laptop to receive it, which puts a fresh entry at the top of the update history.
 
 ## Gotchas
 

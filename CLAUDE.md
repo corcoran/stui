@@ -387,7 +387,7 @@ Display visual indicators for file/folder states following `<file|dir><status>` 
 ### User Actions
 
 - `?` or `Enter` (on files): Show detailed file info popup with metadata and preview:
-  - **Text files**: Scrollable preview with vim keybindings (j/k, gg/G, Ctrl-d/u/f/b, PgUp/PgDn)
+  - **Text files**: Scrollable preview with vim keybindings (j/k, gg/G or Home/End, Ctrl-d/u/f/b, PgUp/PgDn)
   - **Markdown files**: Rendered (headings, lists, code blocks, links, tables); `r` toggles the raw source
   - **JSON files**: Pretty-printed and colored by `logic::json`; `r` toggles the raw source
   - **CSV/TSV files**: Drawn as a table fitted to the pane by `logic::csv` and cut off at the pane edge (never wrapped) when it is still too wide with every column at 3; `r` toggles the raw source. `logic::file::RenderedView` names the formatted types and `logic::formatted::render` dispatches; JSON, CSV and TSV over `MAX_FORMATTED_BYTES` (2 MB) show raw under a notice
@@ -490,8 +490,8 @@ CLI flags: `--debug`, `--vim`, `--config <path>`
 ### Code Organization
 
 **Main modules:**
-- `src/main.rs` (~1,180 lines) - App struct, main event loop (starts ~line 909)
-- `src/app/` - App orchestration: file_ops, filters, ignore, navigation, preview, sorting, sync_states
+- `src/main.rs` (~1,090 lines) - App struct, main event loop (`run_app`, ~line 993)
+- `src/app/` - App orchestration: file_ops, filters, ignore, navigation, main_loop (`run_app`'s per-frame work besides drawing and keys: reconnect backoff, folder refetch after a reconnect, status, system status and connection stats polls, the per-frame event cap, idle work), preview, sorting, sync_states
 - `src/handlers/` - Event handlers: keyboard, api, events
 - `src/services/` - Background: api (async queue), events (long-polling)
 - `src/model/` - Pure state (Elm): syncthing, navigation, ui, performance, types
@@ -499,7 +499,7 @@ CLI flags: `--debug`, `--vim`, `--config <path>`
 - `src/ui/` - Rendering (13 modules): render, folder_list (card-based), breadcrumb, dialogs, icons, legend, search, status_bar (activity feed), system_bar, toast, layout
 - `src/api.rs`, `src/cache.rs`, `src/config.rs`, `src/utils.rs` - Core utilities; `src/terminal_query.rs` asks the terminal questions at startup (XTVERSION, iTerm2's cell size)
 
-**Key patterns:** App initialization loads folders, spawns services. Main event loop (~line 909) processes API responses, keyboard, cache events. Keyboard handler has confirmation dialogs first.
+**Key patterns:** App initialization loads folders, spawns services. Main event loop (`run_app`) processes API responses, keyboard, cache events. Keyboard handler has confirmation dialogs first.
 
 **CRITICAL Architecture Rules:**
 1. **UI Side Effects (toasts, dialogs) MUST be in `handlers/keyboard.rs`**
@@ -532,7 +532,7 @@ CLI flags: `--debug`, `--vim`, `--config <path>`
    ```
 
 ### Event-Driven Cache Invalidation
-Long-polling `/rest/events` for real-time updates. Granular invalidation (file/dir/folder). Handles LocalIndexUpdated, ItemStarted, ItemFinished. Persistent event ID, auto-recovery.
+Long-polling `/rest/events` for real-time updates. `services::events::invalidations_for` maps LocalIndexUpdated, ItemStarted, ItemFinished, RemoteIndexUpdated, ConfigSaved and StateChanged to invalidations (file/dir/folder); other events are ignored, FolderSummary included. StateChanged refetches the folder's status only when its known state is settled (idle, error, unknown): busy folders are polled every 2 s, and `/rest/db/status` is expensive. The last event ID persists in the cache. Syncthing numbers events from 1 again after a restart, and a poll `since` an older ID returns nothing until the new run passes it, so `EventPoller` asks for the latest ID at startup and after an error or empty poll, and resumes from 0 when it is lower.
 
 **Folder config:** `ConfigSaved` only sets `ui.folder_config_stale`. `App::refresh_folder_config` then refetches `/rest/system/config` and never uses the event payload, because events replayed after a restart carry old configs. The config stays stale while disconnected or after a failed fetch, so a later frame retries. `logic::folder::pane_change` decides whether the open pane is kept, reloaded, left or cleared.
 
@@ -616,7 +616,8 @@ All tests pass (`cargo test` across lib, bin and integration targets), zero warn
   - **Test Coverage Requirements:**
     - Model state changes → tests in `src/model/*/tests`
     - Business logic → tests in `src/logic/*/tests`
-    - Integration tests → `tests/*.rs` files (see `tests/reconnection_test.rs`)
+    - Orchestration (handlers, `src/app/`, `main.rs`) → tests in `src/` that drive a real `App` from `create_test_app_with_api_rx` (see `src/app/main_loop.rs`)
+    - Integration tests → `tests/*.rs` files. They reach only the library (`model`, `logic`, `cache`, `api`), not `App` or the handlers, so a test there that "simulates" a handler tests a copy of its logic
     - Aim for 100% coverage of new code paths
   - **Real-World Success Story - Commit fcf4362:**
     - Problem: Folders not populating after reconnection (cost $20 debugging blind)
@@ -661,6 +662,7 @@ All tests pass (`cargo test` across lib, bin and integration targets), zero warn
 Claude can drive stui and look at it: `demo/` runs a throwaway two-node Syncthing with seeded states and a headless sway + kitty session, and screenshots can be viewed with the Read tool. Unit tests share the code's assumptions, so this catches what they miss.
 
 - **For any change to rendering, icons, sync states, navigation, or popups**, after the unit tests pass, capture before/after screenshots (old binary vs new) and compare them for the intended change and for regressions
+- **For any change to event handling, status polling or reconnecting**, also run it against the demo with a debug log and drive Syncthing (restart a node, make an edit): see "Behavior checks" in `demo/README.md`. Debug builds need no asking
 - Ask before `cargo build --release`
 - Never touch the user's real `syncthing` container or `~/.config/stui`; the demo only uses compose project `stui-demo`
 - Don't write ad-hoc shots to `docs/assets/`; those are the README assets, regenerated with `demo/record.sh`
