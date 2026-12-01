@@ -1,5 +1,6 @@
 //! Versioning type menu and number form popups
 
+use crate::logic::ui::MUTED;
 use crate::logic::versioning::VersioningKind;
 use crate::model::types::{VersioningFormState, VersioningMenuState};
 use ratatui::{
@@ -124,7 +125,7 @@ pub fn render_versioning_form(f: &mut Frame, form: &VersioningFormState) {
                     ),
                     style,
                 ),
-                Span::styled(field.hint, Style::default().fg(Color::DarkGray)),
+                Span::styled(field.hint, Style::default().fg(MUTED)),
             ])
         })
         .collect();
@@ -280,6 +281,23 @@ mod tests {
         let rows = rows_of(80, 24, |f| render_versioning_menu(f, &m));
         assert!(!shows(&rows, "(current)"), "{:?}", rows);
         assert!(shows(&rows, "Staggered"));
+    }
+
+    #[test]
+    fn test_form_hint_is_muted() {
+        let form = form(None);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| render_versioning_form(f, &form)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let cell = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                buf[(x, y)].symbol() == "0"
+                    && x + 1 < buf.area.width
+                    && buf[(x + 1, y)].symbol() == "="
+            })
+            .expect("hint drawn");
+        assert_eq!(buf[cell].fg, crate::logic::ui::MUTED);
     }
 
     #[test]

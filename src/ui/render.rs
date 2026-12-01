@@ -150,6 +150,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         (total_files, total_dirs, total_bytes),
         app.model.syncthing.last_transfer_rates,
         app.model.syncthing.version.as_deref(),
+        &app.icon_renderer,
     );
 
     // Render folders pane if visible

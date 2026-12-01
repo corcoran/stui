@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Homebrew**: Install on macOS and Linux with `brew install corcoran/tap/stui`
 
+### 🐛 Bug Fixes
+
+- Folder group headers, folder details, versioning form hints, diff line numbers and Markdown quote bars use a lighter grey. They were nearly invisible in themes where the terminal's dark grey is close to the background
+- In Nerd Font mode, the system bar shows the connection state with a Nerd Font circle instead of the 🟢 / 🟡 / 🔴 emoji
+
 ---
 
 ## [0.16.1] - 2026-11-29

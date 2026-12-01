@@ -371,7 +371,9 @@ impl Renderer {
         self.containers
             .iter()
             .map(|c| match c {
-                Container::Quote => Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+                Container::Quote => {
+                    Span::styled("│ ", Style::default().fg(crate::logic::ui::MUTED))
+                }
                 Container::Margin => Span::raw("  "),
                 Container::Item { marker, used } if first && !used => Span::raw(marker.clone()),
                 Container::Item { marker, .. } => Span::raw(" ".repeat(marker.width())),
@@ -959,6 +961,12 @@ mod tests {
     fn test_block_quote_text_is_italic() {
         let t = render("> quoted", 40);
         assert!(has(span_with(&t, "quoted").style, Modifier::ITALIC));
+    }
+
+    #[test]
+    fn test_block_quote_bar_is_muted() {
+        let t = render("> quoted", 40);
+        assert_eq!(span_with(&t, "│").style.fg, Some(crate::logic::ui::MUTED));
     }
 
     #[test]

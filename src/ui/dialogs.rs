@@ -651,7 +651,7 @@ fn render_metadata_column(
         } else {
             lines.push(Line::from(Span::styled(
                 "Available on: Only this device",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(crate::logic::ui::MUTED),
             )));
         }
     } else {

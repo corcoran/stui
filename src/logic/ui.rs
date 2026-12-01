@@ -3,6 +3,12 @@
 //! Pure functions for UI state cycling and transitions.
 
 use crate::{DisplayMode, SortMode, model::VimCommandState};
+use ratatui::style::Color;
+
+/// Secondary text (group headers, card details, hints, gutters). ANSI `DarkGray` is
+/// near the background in many dark themes, so this is a fixed mid grey that reads
+/// on dark and light backgrounds.
+pub const MUTED: Color = Color::Rgb(140, 140, 140);
 
 /// True when any modal overlay (dialog, menu, popup or history modal) is open.
 ///

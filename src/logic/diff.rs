@@ -168,7 +168,7 @@ pub fn screen_rows(rows: &[DiffRow], width: u16) -> Vec<Line<'static>> {
         .map(digits)
         .max()
         .unwrap_or(1);
-    let gutter_style = Style::default().fg(Color::DarkGray);
+    let gutter_style = Style::default().fg(crate::logic::ui::MUTED);
     let number = |n: Option<usize>| match n {
         Some(n) => format!("{n:>number_width$}"),
         None => " ".repeat(number_width),
@@ -502,7 +502,7 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::BOLD)
         );
-        assert_eq!(span(removed, "│").style.fg, Some(Color::DarkGray));
+        assert_eq!(span(removed, "│").style.fg, Some(crate::logic::ui::MUTED));
         let friday = span(removed, "Friday");
         assert_eq!(friday.style.bg, Some(Color::Rgb(80, 0, 0)));
         assert!(friday.style.add_modifier.contains(Modifier::BOLD));

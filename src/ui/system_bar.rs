@@ -1,5 +1,6 @@
 use crate::api::SystemStatus;
 use crate::model::syncthing::ConnectionState;
+use crate::ui::icons::IconRenderer;
 use ratatui::{
     Frame,
     layout::Rect,
@@ -36,11 +37,15 @@ fn format_transfer_rate(bytes_per_sec: f64) -> String {
 }
 
 /// Render connection status span based on connection state
-fn render_connection_status(state: &ConnectionState) -> Vec<Span<'_>> {
+fn render_connection_status(state: &ConnectionState, icons: &IconRenderer) -> Vec<Span<'static>> {
+    let dot = icons.connection_dot(state);
     match state {
         ConnectionState::Connected => {
             vec![
-                Span::styled("🟢 Connected", Style::default().fg(Color::Green)),
+                Span::styled(
+                    format!("{} Connected", dot),
+                    Style::default().fg(Color::Green),
+                ),
                 Span::raw(" | "),
             ]
         }
@@ -51,11 +56,11 @@ fn render_connection_status(state: &ConnectionState) -> Vec<Span<'_>> {
         } => {
             let text = if *attempt > 1 {
                 format!(
-                    "🟡 Connecting (attempt {}, next: {}s) ",
-                    attempt, next_retry_secs
+                    "{} Connecting (attempt {}, next: {}s) ",
+                    dot, attempt, next_retry_secs
                 )
             } else {
-                "🟡 Connecting... ".to_string()
+                format!("{} Connecting... ", dot)
             };
             vec![
                 Span::styled(text, Style::default().fg(Color::Yellow)),
@@ -65,7 +70,10 @@ fn render_connection_status(state: &ConnectionState) -> Vec<Span<'_>> {
         ConnectionState::Disconnected { message, .. } => {
             // Show raw error message for tech-savvy audience
             vec![
-                Span::styled(format!("🔴 {} ", message), Style::default().fg(Color::Red)),
+                Span::styled(
+                    format!("{} {} ", dot, message),
+                    Style::default().fg(Color::Red),
+                ),
                 Span::raw("| "),
             ]
         }
@@ -83,7 +91,9 @@ pub fn render_system_bar(
     local_state_summary: (u64, u64, u64), // (files, dirs, bytes)
     last_transfer_rates: Option<(f64, f64)>, // (download, upload) in bytes/sec
     version: Option<&str>,
+    icons: &IconRenderer,
 ) {
+    let dot = icons.connection_dot(connection_state);
     let system_line = if let (true, Some(sys_status)) = (
         matches!(connection_state, ConnectionState::Connected),
         system_status,
@@ -92,7 +102,7 @@ pub fn render_system_bar(
         let uptime_str = format_uptime(sys_status.uptime);
         let (total_files, total_dirs, total_bytes) = local_state_summary;
 
-        let mut spans = render_connection_status(connection_state);
+        let mut spans = render_connection_status(connection_state, icons);
         spans.push(Span::raw(device_name.unwrap_or("Unknown")));
         if let Some(version) = version {
             spans.push(Span::raw(format!(" · Syncthing {}", version)));
@@ -127,7 +137,7 @@ pub fn render_system_bar(
             ConnectionState::Disconnected { message, .. } => {
                 // Show error message (no device name since we're not connected)
                 vec![Span::styled(
-                    format!("🔴 {}", message),
+                    format!("{} {}", dot, message),
                     Style::default().fg(Color::Red),
                 )]
             }
@@ -141,11 +151,11 @@ pub fn render_system_bar(
                 // Show connecting status
                 let text = if *attempt > 1 {
                     format!(
-                        "🟡 Connecting (attempt {}, next: {}s)",
-                        attempt, next_retry_secs
+                        "{} Connecting (attempt {}, next: {}s)",
+                        dot, attempt, next_retry_secs
                     )
                 } else {
-                    "🟡 Connecting...".to_string()
+                    format!("{} Connecting...", dot)
                 };
                 spans.push(Span::styled(text, Style::default().fg(Color::Yellow)));
 
@@ -163,7 +173,7 @@ pub fn render_system_bar(
             ConnectionState::Connected => {
                 // Connected but no system status - still loading
                 let mut spans = vec![Span::styled(
-                    "🟢 Connected",
+                    format!("{} Connected", dot),
                     Style::default().fg(Color::Green),
                 )];
 
@@ -190,9 +200,20 @@ pub fn render_system_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::icons::{IconMode, IconTheme};
     use ratatui::{Terminal, backend::TestBackend};
 
     fn text_row(version: Option<&str>) -> String {
+        row_for(&ConnectionState::Connected, true, version, IconMode::Emoji)
+    }
+
+    fn row_for(
+        state: &ConnectionState,
+        with_status: bool,
+        version: Option<&str>,
+        mode: IconMode,
+    ) -> String {
+        let icons = IconRenderer::new(mode, IconTheme::default());
         let status = SystemStatus {
             my_id: "MLCMR7B".to_string(),
             uptime: 1500,
@@ -205,12 +226,13 @@ mod tests {
                 render_system_bar(
                     f,
                     f.area(),
-                    &ConnectionState::Connected,
-                    Some(&status),
+                    state,
+                    with_status.then_some(&status),
                     Some("laptop"),
                     (42, 9, 1024),
                     None,
                     version,
+                    &icons,
                 )
             })
             .unwrap();
@@ -231,5 +253,44 @@ mod tests {
         let row = text_row(None);
         assert!(row.contains("laptop | Up:"), "{}", row);
         assert!(!row.contains("Syncthing"), "{}", row);
+    }
+
+    #[test]
+    fn test_system_bar_emoji_mode_keeps_green_emoji() {
+        let row = text_row(None);
+        assert!(row.contains("🟢"), "{}", row);
+    }
+
+    #[test]
+    fn test_system_bar_nerd_font_mode_uses_circle_glyph() {
+        let connecting = ConnectionState::Connecting {
+            attempt: 1,
+            last_error: None,
+            next_retry_secs: 1,
+        };
+        let disconnected = ConnectionState::Disconnected {
+            error_type: crate::logic::errors::ErrorType::Other,
+            message: "refused".to_string(),
+        };
+        for (state, with_status, text) in [
+            (
+                &ConnectionState::Connected,
+                true,
+                "\u{F111} Connected | laptop",
+            ),
+            (
+                &ConnectionState::Connected,
+                false,
+                "\u{F111} Connected | laptop",
+            ),
+            (&connecting, false, "\u{F111} Connecting..."),
+            (&disconnected, false, "\u{F111} refused"),
+        ] {
+            let row = row_for(state, with_status, None, IconMode::NerdFont);
+            assert!(row.contains(text), "{:?} missing in {:?}", text, row);
+            for emoji in ["🟢", "🟡", "🔴"] {
+                assert!(!row.contains(emoji), "{}", row);
+            }
+        }
     }
 }

@@ -4,6 +4,7 @@ use ratatui::{
 };
 
 use crate::api::SyncState;
+use crate::model::syncthing::ConnectionState;
 
 /// Icon display mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +303,17 @@ impl IconRenderer {
         }
     }
 
+    /// Dot before the connection state in the system bar. The span's color tells the
+    /// states apart in Nerd Font mode.
+    pub fn connection_dot(&self, state: &ConnectionState) -> &'static str {
+        match (self.mode, state) {
+            (IconMode::NerdFont, _) => "\u{F111}",
+            (IconMode::Emoji, ConnectionState::Connected) => "🟢",
+            (IconMode::Emoji, ConnectionState::Connecting { .. }) => "🟡",
+            (IconMode::Emoji, ConnectionState::Disconnected { .. }) => "🔴",
+        }
+    }
+
     /// Render clock icon for activity status
     pub fn render_clock(&self) -> &'static str {
         match self.mode {
@@ -335,6 +347,43 @@ impl IconRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ========================================
+    // CONNECTION DOT
+    // ========================================
+
+    fn connection_states() -> [ConnectionState; 3] {
+        [
+            ConnectionState::Connected,
+            ConnectionState::Connecting {
+                attempt: 1,
+                last_error: None,
+                next_retry_secs: 1,
+            },
+            ConnectionState::Disconnected {
+                error_type: crate::logic::errors::ErrorType::Other,
+                message: "down".to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn test_connection_dot_emoji_mode() {
+        let r = IconRenderer::new(IconMode::Emoji, IconTheme::default());
+        let dots: Vec<&str> = connection_states()
+            .iter()
+            .map(|s| r.connection_dot(s))
+            .collect();
+        assert_eq!(dots, vec!["🟢", "🟡", "🔴"]);
+    }
+
+    #[test]
+    fn test_connection_dot_nerd_font_mode_is_one_circle() {
+        let r = IconRenderer::new(IconMode::NerdFont, IconTheme::default());
+        for state in connection_states() {
+            assert_eq!(r.connection_dot(&state), "\u{F111}");
+        }
+    }
 
     // ========================================
     // WARNING ICON

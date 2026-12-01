@@ -2,6 +2,7 @@ use super::icons::{FolderState, IconRenderer};
 use crate::api::{Folder, FolderStatus};
 use crate::logic::folder_card::{FolderCardState, calculate_folder_card_state, card_lines};
 use crate::logic::folder_groups::{FolderRow, folder_rows, groups_supported, row_of_folder};
+use crate::logic::ui::MUTED;
 use ratatui::{
     Frame,
     layout::Rect,
@@ -106,10 +107,7 @@ fn render_group_header(name: &str, inner_width: u16) -> ListItem<'static> {
     } else {
         format!("{}{}", prefix, "─".repeat(width - prefix.width()))
     };
-    ListItem::new(Line::from(Span::styled(
-        text,
-        Style::default().fg(Color::DarkGray),
-    )))
+    ListItem::new(Line::from(Span::styled(text, Style::default().fg(MUTED))))
 }
 
 /// Folder list title with counts, shortened to fit `inner_width` columns
@@ -217,7 +215,7 @@ fn render_folder_card(
     if let Some(detail) = card.detail {
         lines.push(Line::from(Span::styled(
             format!("     {}", detail),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(MUTED),
         )));
     }
     if let Some(pending) = card.pending {
@@ -440,7 +438,7 @@ mod tests {
         let buf = draw(58, &folders, &statuses, None, true);
         let y = find_row(&buf, "⇅ Send & Receive · 2.7 MB");
         let x = find_col(&buf, y, "⇅");
-        assert_eq!(buf[(x, y)].fg, Color::DarkGray);
+        assert_eq!(buf[(x, y)].fg, MUTED);
     }
 
     #[test]
@@ -537,7 +535,7 @@ mod tests {
         assert!(headers[1].contains("Work"));
         assert!(headers[2].contains("Ungrouped"));
         let y = find_row(&buf, "── Work");
-        assert_eq!(buf[(1, y)].fg, Color::DarkGray);
+        assert_eq!(buf[(1, y)].fg, MUTED);
     }
 
     #[test]
