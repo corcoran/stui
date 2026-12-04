@@ -15,6 +15,12 @@ Linux with Docker and a Wayland-capable GPU stack. On Arch:
 sudo pacman -S sway kitty grim wf-recorder gifski perl-image-exiftool imagemagick ffmpeg jq ttf-jetbrains-mono-nerd
 ```
 
+On macOS only the cluster scripts (`up.sh`, `down.sh`) run. They need Docker, `jq` and:
+
+```
+brew install coreutils exiftool imagemagick
+```
+
 The font in `kitty.conf` is JetBrainsMono Nerd Font Mono (`ttf-jetbrains-mono-nerd`). `record.sh` checks for the tools and prints what's missing.
 
 ## Regenerating README assets

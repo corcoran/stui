@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Shared helpers for demo scripts. Source, don't execute.
 
+# The scripts use GNU touch -d and stat -c. On macOS that needs Homebrew coreutils.
+if [ "$(uname -s)" = Darwin ]; then
+    gnubin="$(brew --prefix coreutils 2>/dev/null)/libexec/gnubin"
+    [ -d "$gnubin" ] || { echo "error: GNU coreutils required: brew install coreutils" >&2; exit 1; }
+    PATH="$gnubin:$PATH"
+    unset gnubin
+fi
+
 DEMO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$DEMO/.." && pwd)"
 RUN="$DEMO/.run"

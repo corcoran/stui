@@ -42,7 +42,7 @@ seed_projects() {
     cp "$REPO"/src/logic/*.rs "$d/stui/src/"
     cp "$REPO/Cargo.toml" "$d/stui/"
     # Plain-markdown slice of the real README: its top is an HTML screenshot table.
-    { echo "# stui"; echo; sed -n '/^## Features/,/^## Configuration/{/^## Configuration/!p}' "$REPO/README.md"; } \
+    { echo "# stui"; echo; sed -n '/^## Features/,/^## Configuration/{/^## Configuration/!p;}' "$REPO/README.md"; } \
         > "$d/stui/README.md"
     age "$d/stui/README.md" 6; age "$d/stui/Cargo.toml" 2
     local i=1; for f in "$d"/stui/src/*.rs; do age "$f" $((i++ % 20 + 1)); done
@@ -152,7 +152,8 @@ seed_media() {
 
 # add_folder NODE ID TYPE PEER_ID [PAUSED]
 add_folder() {
-    local label="${2^}"
+    local label
+    label="$(printf %s "${2:0:1}" | tr '[:lower:]' '[:upper:]')${2:1}"
     api "$1" POST /rest/config/folders "$(jq -nc \
         --arg id "$2" --arg label "$label" --arg path "/data/$label" \
         --arg type "$3" --arg peer "$4" --argjson paused "${5:-false}" \
