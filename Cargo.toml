@@ -2,6 +2,7 @@
 name = "stui"
 version = "0.16.2"
 edition = "2024"
+license = "MIT"
 
 [features]
 # Render image previews with libchafa in terminals without a graphics protocol.

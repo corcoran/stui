@@ -340,7 +340,7 @@ mod tests {
         rows_of(30, 3, |f| render_versioning_menu(f, &m));
     }
 
-    const LONG: &str = "/home/jeff/Work/synctui/demo/.run/laptop/data/Projects/.stversions";
+    const LONG: &str = "/home/user/projects/stui/demo/.run/laptop/data/Projects/.stversions";
 
     #[test]
     fn test_form_fits_a_long_location() {
