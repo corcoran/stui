@@ -1,0 +1,64 @@
+name: Update Homebrew tap
+
+# A draft release's archives can't be downloaded, so this runs when the
+# release is published, not when the release workflow makes the draft.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to put in the tap, such as v1.2.3
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  update-tap:
+    name: Update the formula in corcoran/homebrew-tap
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    env:
+      FORMULA: Formula/stui.rb
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Download the release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.tar.gz' -D dist
+          (cd dist && sha256sum -- *.tar.gz) > sums.txt
+          cat sums.txt
+
+      - uses: actions/checkout@v4
+        with:
+          repository: corcoran/homebrew-tap
+          token: ${{ secrets.TAP_TOKEN }}
+          path: tap
+
+      # Each sha256 line belongs to the url line above it, matched by archive name.
+      - name: Set the version and checksums
+        run: |
+          awk -v ver="${TAG#v}" -v sums=sums.txt '
+            BEGIN { while ((getline l < sums) > 0) { split(l, f, " "); sha[f[2]] = f[1] } }
+            /^  version "/ { sub(/"[^"]*"/, "\"" ver "\"") }
+            /url "/ { asset = ""; for (n in sha) if (index($0, n)) asset = n }
+            /sha256 "/ && asset != "" { sub(/"[^"]*"/, "\"" sha[asset] "\""); asset = ""; done++ }
+            { print }
+            END { if (done != 4) { print "set " done " checksums, expected 4" > "/dev/stderr"; exit 1 } }
+          ' "tap/$FORMULA" > formula.rb
+          mv formula.rb "tap/$FORMULA"
+          git -C tap diff
+
+      - name: Commit and push
+        working-directory: tap
+        run: |
+          if git diff --quiet; then
+            echo "The formula already has $TAG."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "stui ${TAG#v}"
+          git push
