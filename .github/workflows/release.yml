@@ -12,8 +12,28 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check-version:
+    name: Check the tag matches Cargo.toml and CHANGELOG.md
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare the tag with Cargo.toml and CHANGELOG.md
+        run: |
+          source scripts/release-lib.sh
+          cargo=$(cargo_version Cargo.toml)
+          if [ "${GITHUB_REF_NAME#v}" != "$cargo" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $cargo in Cargo.toml."
+            exit 1
+          fi
+          if ! changelog_section CHANGELOG.md "$cargo" > /dev/null; then
+            echo "::error::CHANGELOG.md has no section for $cargo."
+            exit 1
+          fi
+
   build-linux-x86:
     name: Build Linux x86_64
+    needs: check-version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,6 +72,7 @@ jobs:
 
   build-linux-arm:
     name: Build Linux ARM64
+    needs: check-version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -93,6 +114,7 @@ jobs:
   build-macos-intel:
     name: Build macOS Intel
     # Cross-compiled on Apple Silicon: GitHub no longer provides Intel macOS runners.
+    needs: check-version
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -128,6 +150,7 @@ jobs:
 
   build-macos-arm:
     name: Build macOS Apple Silicon
+    needs: check-version
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -161,6 +184,7 @@ jobs:
 
   build-windows:
     name: Build Windows x86_64
+    needs: check-version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -210,48 +234,22 @@ jobs:
         with:
           path: artifacts
 
+      - name: Write release notes
+        run: |
+          source scripts/release-lib.sh
+          changelog_section CHANGELOG.md "${GITHUB_REF_NAME#v}" > body.md
+          echo >> body.md
+          sed -e "s#@TAG@#$GITHUB_REF_NAME#g" -e "s#@REPO@#$GITHUB_REPOSITORY#g" \
+            .github/release-install.md >> body.md
+
       - name: Create release
         uses: softprops/action-gh-release@v1
         with:
           draft: true
+          body_path: body.md
           files: |
             artifacts/stui-linux-x86_64/stui-linux-x86_64.tar.gz
             artifacts/stui-linux-aarch64/stui-linux-aarch64.tar.gz
             artifacts/stui-macos-intel/stui-macos-intel.tar.gz
             artifacts/stui-macos-arm64/stui-macos-arm64.tar.gz
             artifacts/stui-windows-x86_64/stui-windows-x86_64.zip
-          body: |
-            ## Installation
-
-            Download the appropriate archive for your platform and extract it:
-
-            **Linux (x86_64):**
-            ```bash
-            tar -xzf stui-linux-x86_64.tar.gz
-            sudo cp stui/stui /usr/local/bin/
-            ```
-
-            **Linux (ARM64):**
-            ```bash
-            tar -xzf stui-linux-aarch64.tar.gz
-            sudo cp stui/stui /usr/local/bin/
-            ```
-
-            **macOS (Intel):**
-            ```bash
-            tar -xzf stui-macos-intel.tar.gz
-            sudo cp stui/stui /usr/local/bin/
-            ```
-
-            **macOS (Apple Silicon):**
-            ```bash
-            tar -xzf stui-macos-arm64.tar.gz
-            sudo cp stui/stui /usr/local/bin/
-            ```
-
-            **Windows:**
-            Extract the zip file and add the `stui` folder to your PATH, or copy `stui/stui.exe` to a directory in your PATH.
-
-            ## Configuration
-
-            See the included `config.yaml.example` file and [README.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md#configuration) for setup instructions.

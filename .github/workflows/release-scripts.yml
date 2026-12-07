@@ -1,0 +1,35 @@
+name: Release scripts
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'scripts/**'
+      - 'CHANGELOG.md'
+      - 'Cargo.toml'
+      - '.github/workflows/release-scripts.yml'
+  pull_request:
+    branches:
+      - master
+    paths:
+      - 'scripts/**'
+      - 'CHANGELOG.md'
+      - 'Cargo.toml'
+      - '.github/workflows/release-scripts.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    name: Release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test the release library
+        run: bash scripts/test-release-lib.sh
+
+      - name: Run shellcheck
+        run: shellcheck scripts/release-lib.sh scripts/test-release-lib.sh
