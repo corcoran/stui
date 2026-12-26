@@ -295,6 +295,7 @@ The CI pipeline runs these checks automatically:
    - `cargo fmt -- --check` - Verify formatting
    - `cargo clippy --all-targets -- -D warnings` - Run linter
    - `cargo build --release` - Build project
+   - `cargo test` on macOS and `cargo build` on Windows
 
 2. **release.yml** (on version tags):
    - `cargo test --verbose` - Run all tests before building
