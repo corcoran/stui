@@ -299,6 +299,9 @@ The CI pipeline runs these checks automatically:
 2. **release.yml** (on version tags):
    - `cargo test --verbose` - Run all tests before building
 
+3. **audit.yml** (when `Cargo.toml` or `Cargo.lock` changes, and weekly):
+   - `cargo audit` - Fails on a known vulnerability, warns about unmaintained crates
+
 **If checks fail:**
 1. Run locally to see the issue: `cargo fmt` and `cargo clippy`
 2. Fix the issues (most cargo fmt issues auto-fix)

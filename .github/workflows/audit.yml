@@ -1,0 +1,47 @@
+name: Dependency audit
+
+# The weekly run finds advisories published after Cargo.lock last changed.
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/audit.yml'
+  pull_request:
+    branches:
+      - master
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/audit.yml'
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    env:
+      VERSION: 0.23.0
+      SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download cargo-audit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name="cargo-audit-x86_64-unknown-linux-musl-v$VERSION"
+          gh release download "cargo-audit/v$VERSION" -R rustsec/rustsec -p "$name.tgz" -D "$RUNNER_TEMP"
+          echo "$SHA256  $RUNNER_TEMP/$name.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$name.tgz" -C "$RUNNER_TEMP" --strip-components 1 "$name/cargo-audit"
+
+      # Fails on a vulnerability. An unmaintained crate is only a warning.
+      - name: Check Cargo.lock for known vulnerabilities
+        run: '"$RUNNER_TEMP/cargo-audit" audit'
