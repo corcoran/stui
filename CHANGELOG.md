@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 🐛 Bug Fixes
 
 - stui no longer writes the folders and directories you browse to the debug log unless you start it with `--debug`
-- On Linux and macOS, only you can read the debug log, and stui does not write to it through a symlink. It holds file names and is in the shared temp directory
+- On Linux and macOS, only you can read the debug log. stui does not write to it through a symlink
 - In a terminal that does not answer image support queries, stui no longer loses key presses
 
 ---

@@ -20,8 +20,8 @@ pub fn log_debug(msg: &str) {
 
 /// Appends `line` to the log at `path`, whether or not debug mode is on.
 ///
-/// The log holds file names and sits in a directory that other users can write to. On Unix
-/// only its owner can read it, and a symlink, a FIFO or another user's file is an error.
+/// The log holds file names, and other users can write to its directory. On Unix, only the
+/// owner can read the log. A symlink, a FIFO or another user's file is an error.
 pub fn append_log_line(path: &Path, line: &str) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);

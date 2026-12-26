@@ -26,9 +26,10 @@ pub fn ask(_request: &str, _timeout: Duration) -> Vec<u8> {
     Vec::new()
 }
 
-/// Runs `query`, then puts the terminal back in the mode it had before. ratatui-image's query
-/// leaves raw mode on when the terminal doesn't answer, and stui would then restore raw mode
-/// on exit, which leaves a shell that doesn't show what is typed.
+/// Runs `query`, then puts the terminal back in the mode it had before.
+///
+/// ratatui-image's query leaves raw mode on when the terminal doesn't answer. stui restores
+/// the mode it started with on exit, so the shell would stay in raw mode and hide typed text.
 pub fn keep_mode<T>(query: impl FnOnce() -> T) -> T {
     #[cfg(unix)]
     {

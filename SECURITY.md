@@ -36,10 +36,11 @@ attach a small sample that contains no private data.
 
 ### What to expect
 
-- The maintainer acknowledges your report after a first look at it.
-- You get an assessment of its severity and whether it is in scope.
-- If it is confirmed, a later release fixes it. The vulnerability is made public
-  after users have had time to update. You are credited if you want to be.
+- The maintainer reads your report and acknowledges it.
+- The maintainer tells you if it is in scope and how severe it is.
+- If the maintainer confirms the vulnerability, a later release fixes it. The
+  maintainer makes it public after users have had time to update, and credits you
+  if you want.
 
 One person maintains stui as a hobby project, so response times are best-effort.
 Thank you for your patience and for reporting responsibly.
