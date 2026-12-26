@@ -353,8 +353,7 @@ impl App {
             let setting = config.image_protocol.to_lowercase();
             let env = |name: &str| std::env::var(name).ok();
             let asks = matches!(setting.as_str(), "auto" | "iterm2");
-            // Asked before ratatui-image's query: its reader thread restores the terminal mode
-            // only after that query returns. The name is asked in-band, so it arrives over SSH.
+            // The name is asked in-band, so it arrives over SSH
             let terminal = if asks {
                 let reply = terminal_query::ask("\x1b[>q\x1b[c", terminal_query::ANSWER_TIMEOUT);
                 let text = logic::platform::xtversion_text(&reply);
@@ -376,13 +375,14 @@ impl App {
             };
 
             // Get picker with terminal dimensions
-            let mut picker = match ratatui_image::picker::Picker::from_query_stdio() {
-                Ok(p) => p,
-                Err(e) => {
-                    log_debug(&format!("Image preview: Failed to detect terminal: {}", e));
-                    ratatui_image::picker::Picker::halfblocks()
-                }
-            };
+            let mut picker =
+                match terminal_query::keep_mode(ratatui_image::picker::Picker::from_query_stdio) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        log_debug(&format!("Image preview: Failed to detect terminal: {}", e));
+                        ratatui_image::picker::Picker::halfblocks()
+                    }
+                };
 
             // Apply protocol from config
             match setting.as_str() {

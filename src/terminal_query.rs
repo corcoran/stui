@@ -26,6 +26,30 @@ pub fn ask(_request: &str, _timeout: Duration) -> Vec<u8> {
     Vec::new()
 }
 
+/// Runs `query`, then puts the terminal back in the mode it had before. ratatui-image's query
+/// leaves raw mode on when the terminal doesn't answer, and stui would then restore raw mode
+/// on exit, which leaves a shell that doesn't show what is typed.
+pub fn keep_mode<T>(query: impl FnOnce() -> T) -> T {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        keep_mode_on(std::io::stdin().as_fd(), query)
+    }
+    #[cfg(not(unix))]
+    query()
+}
+
+#[cfg(unix)]
+fn keep_mode_on<T>(terminal: std::os::fd::BorrowedFd<'_>, query: impl FnOnce() -> T) -> T {
+    use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+    let mode = tcgetattr(terminal);
+    let result = query();
+    if let Ok(mode) = mode {
+        let _ = tcsetattr(terminal, OptionalActions::Now, &mode);
+    }
+    result
+}
+
 /// Writes `request` to `output`, then reads `input` until a device attributes answer arrives,
 /// `input` closes or `timeout` passes. `input` is polled and never read while empty, so once
 /// this returns nothing is left waiting on it to take a keypress meant for the app.
@@ -114,6 +138,38 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(150), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         drop(writer);
+    }
+
+    #[test]
+    fn test_keep_mode_on_restores_a_mode_the_query_changed() {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+        let main = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&main).unwrap();
+        unlockpt(&main).unwrap();
+        let path = ptsname(&main, Vec::new()).unwrap();
+        let terminal = rustix::fs::open(
+            path.as_c_str(),
+            rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let echoes = || {
+            let mode = tcgetattr(&terminal).unwrap();
+            mode.local_modes.contains(LocalModes::ECHO)
+        };
+        assert!(echoes());
+
+        let result = keep_mode_on(terminal.as_fd(), || {
+            let mut raw = tcgetattr(&terminal).unwrap();
+            raw.make_raw();
+            tcsetattr(&terminal, OptionalActions::Now, &raw).unwrap();
+            assert!(!echoes());
+            7
+        });
+
+        assert_eq!(result, 7);
+        assert!(echoes());
     }
 
     #[test]

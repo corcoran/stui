@@ -26,7 +26,7 @@ clap = { version = "4.6", features = ["derive"] }
 shell-words = "1"
 unicode-width = "0.2"
 similar = { version = "3.2", features = ["inline"] }
-ratatui-image = { version = "11.1", default-features = false, features = ["image-defaults", "crossterm"] }
+ratatui-image = { version = "12.0", default-features = false, features = ["image-defaults", "crossterm"] }
 image = { version = "0.25", default-features = true }
 codepage-437 = "0.1"
 chrono = "0.4"
@@ -36,7 +36,10 @@ tar = { version = "0.4.46", default-features = false }
 flate2 = "1.1.11"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["event", "fs"] }
+rustix = { version = "1.1", features = ["event", "fs", "termios"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1", features = ["pty"] }
 
 [build-dependencies]
 chrono = "0.4"
