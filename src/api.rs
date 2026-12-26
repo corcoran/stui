@@ -1,20 +1,9 @@
 use crate::services::events::SyncthingEvent;
-use crate::utils;
+use crate::utils::log_debug;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
-
-fn log_debug(msg: &str) {
-    use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(utils::get_debug_log_path())
-    {
-        let _ = writeln!(file, "{}", msg);
-    }
-}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FolderDevice {
@@ -1363,6 +1352,18 @@ mod tests {
         .expect("the request's own timeout ends it, not the test's");
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_browse_writes_no_log_without_debug_mode() {
+        let url = crate::test_http::spawn_json_stub("[]").await;
+        let client = SyncthingClient::new(url, "k".to_string());
+        let folder = format!("no-debug-{}", std::process::id());
+
+        client.browse_folder(&folder, Some("dir/")).await.unwrap();
+
+        let log = std::fs::read(crate::utils::get_debug_log_path()).unwrap_or_default();
+        assert!(!String::from_utf8_lossy(&log).contains(&folder));
     }
 
     #[tokio::test]

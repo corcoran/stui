@@ -36,7 +36,7 @@ tar = { version = "0.4.46", default-features = false }
 flate2 = "1.1.11"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["event"] }
+rustix = { version = "1.1", features = ["event", "fs"] }
 
 [build-dependencies]
 chrono = "0.4"

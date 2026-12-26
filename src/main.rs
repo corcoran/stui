@@ -55,6 +55,7 @@ use cache::CacheDb;
 use config::Config;
 use stui::{DisplayMode, SortMode};
 use ui::icons::{IconMode, IconRenderer, IconTheme};
+use utils::log_debug;
 
 // Build version string with git hash and build date
 const VERSION: &str = concat!(
@@ -64,23 +65,6 @@ const VERSION: &str = concat!(
     ") - ",
     env!("BUILD_DATE")
 );
-
-fn log_debug(msg: &str) {
-    // Only log if debug mode is enabled
-    if !DEBUG_MODE.load(Ordering::Relaxed) {
-        return;
-    }
-
-    use std::fs::OpenOptions;
-    use std::io::Write;
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(utils::get_debug_log_path())
-    {
-        let _ = writeln!(file, "{}", msg);
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct ImageMetadata {

@@ -1,28 +1,10 @@
-use crate::utils;
+use crate::utils::log_debug;
 use anyhow::Result;
 use chrono::DateTime;
 use reqwest::Client;
 use serde::Deserialize;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
-
-fn log_debug(msg: &str) {
-    // Only log if debug mode is enabled
-    if !crate::DEBUG_MODE.load(Ordering::Relaxed) {
-        return;
-    }
-
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(utils::get_debug_log_path())
-    {
-        let _ = writeln!(file, "{}", msg);
-    }
-}
 
 /// Parse RFC3339 timestamp from Syncthing event into SystemTime
 /// Falls back to current time if parsing fails

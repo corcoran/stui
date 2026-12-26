@@ -1,8 +1,5 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, interval};
 
@@ -13,22 +10,7 @@ use crate::api::{
 use crate::logic::versions::{
     UndeleteOutcome, UndeleteResult, has_version_at, newest_first, newest_time, paths_below,
 };
-use crate::utils;
-
-fn log_debug(msg: &str) {
-    // Only log if debug mode is enabled
-    if !crate::DEBUG_MODE.load(Ordering::Relaxed) {
-        return;
-    }
-
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(utils::get_debug_log_path())
-    {
-        let _ = writeln!(file, "{}", msg);
-    }
-}
+use crate::utils::log_debug;
 
 /// Page size of the need fetch behind the syncing set and the need index. Pagination spans
 /// progress, queued and rest in that order; a folder needing more items gets an incomplete index.

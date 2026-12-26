@@ -1,28 +1,10 @@
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 
 use crate::api::{BrowseItem, FolderStatus, NeedResponse, SyncState};
-use crate::utils;
-
-fn log_debug(msg: &str) {
-    // Only log if debug mode is enabled
-    if !crate::DEBUG_MODE.load(Ordering::Relaxed) {
-        return;
-    }
-
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(utils::get_debug_log_path())
-    {
-        let _ = writeln!(file, "{}", msg);
-    }
-}
+use crate::utils::{self, log_debug};
 
 pub struct CacheDb {
     conn: Connection,

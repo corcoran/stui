@@ -403,12 +403,7 @@ impl App {
             }
             CopyOutcome::NothingToCopy => return outcome,
         };
-        use std::io::Write;
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(crate::utils::get_debug_log_path())
-            .and_then(|mut f| writeln!(f, "{}", line));
+        let _ = crate::utils::append_log_line(&crate::utils::get_debug_log_path(), &line);
         outcome
     }
 }
