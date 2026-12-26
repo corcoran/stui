@@ -54,11 +54,12 @@ impl Config {
         let has_content = yaml.lines().map(str::trim).any(|line| {
             !line.is_empty() && !line.starts_with('#') && line != "---" && line != "..."
         });
-        Ok(serde_saphyr::from_str(if has_content {
-            yaml
-        } else {
-            "{}"
-        })?)
+        let options = serde_saphyr::options! {
+            // Without this, a quoted boolean such as `vim_mode: "true"` is an error
+            coerce_quoted_scalars: true,
+        };
+        let yaml = if has_content { yaml } else { "{}" };
+        Ok(serde_saphyr::from_str_with_options(yaml, options)?)
     }
 }
 
@@ -171,6 +172,21 @@ mod tests {
         assert_eq!(config.api_key, "abc123");
         assert_eq!(config.base_url, "http://127.0.0.1:8384");
         assert!(config.vim_mode);
+    }
+
+    #[test]
+    fn test_quoted_booleans_parse() {
+        let yaml = format!("{}vim_mode: \"true\"\nterminal_title: 'false'\n", MINIMAL);
+        let config = Config::from_yaml(&yaml).unwrap();
+        assert!(config.vim_mode);
+        assert!(!config.terminal_title);
+    }
+
+    #[test]
+    fn test_all_digit_api_key_stays_text() {
+        let config =
+            Config::from_yaml("api_key: 0123_456\nbase_url: http://127.0.0.1:8384\n").unwrap();
+        assert_eq!(config.api_key, "0123_456");
     }
 
     fn parse_error(yaml: &str) -> String {
