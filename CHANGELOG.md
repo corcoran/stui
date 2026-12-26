@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [0.16.3] - 2026-12-25
+
 ### 🐛 Bug Fixes
 
 - stui no longer writes the folders and directories you browse to the debug log unless you start it with `--debug`
