@@ -796,6 +796,7 @@ mod tests {
         }];
         assert!(has_version_at(&entries, "2026-11-27T13:30:05Z"));
         assert!(!has_version_at(&entries, "2026-11-27T13:30:06Z"));
+        assert!(!has_version_at(&entries, "2026-11-27T13:30:05.000000001Z"));
         assert!(!has_version_at(&entries, "bad"));
         let bad = vec![FileVersion {
             version_time: "bad".to_string(),
