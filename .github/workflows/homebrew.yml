@@ -31,7 +31,7 @@ jobs:
           (cd dist && sha256sum -- *.tar.gz) > sums.txt
           cat sums.txt
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: corcoran/homebrew-tap
           token: ${{ secrets.TAP_TOKEN }}
