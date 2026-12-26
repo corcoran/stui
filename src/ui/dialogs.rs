@@ -441,7 +441,7 @@ fn version_prefix(state: &FileInfoPopupState) -> String {
             versions.entries.len(),
             version,
             versions.trash_can,
-            chrono::Local::now(),
+            &jiff::ZonedDateTime::now(),
         ),
         _ => String::new(),
     }
@@ -453,7 +453,7 @@ fn render_versions_block(f: &mut Frame, area: Rect, state: &FileInfoPopupState) 
     let Some(versions) = &state.versions else {
         return;
     };
-    let now = chrono::Local::now();
+    let now = jiff::ZonedDateTime::now();
     let marker = |selected: bool| if selected { "▸ " } else { "  " };
     let mut rows: Vec<Line> = Vec::new();
     if versions.has_current {
@@ -468,7 +468,7 @@ fn render_versions_block(f: &mut Frame, area: Rect, state: &FileInfoPopupState) 
         rows.push(Line::from(format!(
             "{}{:<16}{:>8}",
             marker(versions.selected == Some(i)),
-            crate::logic::versions::list_time(&version.version_time, now),
+            crate::logic::versions::list_time(&version.version_time, &now),
             utils::format_bytes(version.size)
         )));
     }
@@ -2177,7 +2177,7 @@ mod tests {
     }
 
     fn listed(raw: &str) -> String {
-        crate::logic::versions::list_time(raw, chrono::Local::now())
+        crate::logic::versions::list_time(raw, &jiff::ZonedDateTime::now())
     }
 
     #[test]

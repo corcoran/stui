@@ -516,7 +516,8 @@ impl App {
         let (label, paths, saved) = if is_dir {
             (format!("{name}/"), paths_below(map, &path), None)
         } else {
-            let saved = newest_time(map, &path).map(|time| list_time(time, chrono::Local::now()));
+            let saved =
+                newest_time(map, &path).map(|time| list_time(time, &jiff::ZonedDateTime::now()));
             (name, vec![path.clone()], saved)
         };
         Some(UndeleteTarget {
@@ -2865,7 +2866,7 @@ mod tests {
     }
 
     fn saved(time: &str) -> String {
-        crate::logic::versions::list_time(time, chrono::Local::now())
+        crate::logic::versions::list_time(time, &jiff::ZonedDateTime::now())
     }
 
     #[tokio::test]

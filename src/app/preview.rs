@@ -221,7 +221,7 @@ impl App {
         let Some(old) = read.text() else {
             return VersionDiff::NotText;
         };
-        let now = chrono::Local::now();
+        let now = jiff::ZonedDateTime::now();
         let (other, target) = if versions.has_current {
             let host_path = host_path(&self.path_map, folder, file_path);
             let read = read_host_file(&host_path, file_path).await;
@@ -235,7 +235,7 @@ impl App {
             let read = self
                 .read_version(&folder.id, file_path, newest, &versions.location, key)
                 .await;
-            (read, logic::versions::list_time(&newest.version_time, now))
+            (read, logic::versions::list_time(&newest.version_time, &now))
         };
         let Some(new) = other.text() else {
             return VersionDiff::NotText;
@@ -247,7 +247,7 @@ impl App {
         let name = file_path.rsplit('/').next().unwrap_or(file_path);
         let old_label = format!(
             "{name}  {}",
-            logic::versions::list_time(&version.version_time, now)
+            logic::versions::list_time(&version.version_time, &now)
         );
         let new_label = format!("{name}  {target}");
         let (old, new) = (old.to_string(), new.to_string());

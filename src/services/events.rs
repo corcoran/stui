@@ -1,6 +1,6 @@
 use crate::utils::log_debug;
 use anyhow::Result;
-use chrono::DateTime;
+use jiff::Timestamp;
 use reqwest::Client;
 use serde::Deserialize;
 use std::time::{Duration, SystemTime};
@@ -14,9 +14,8 @@ fn parse_event_time(time_str: &str) -> SystemTime {
 
 /// RFC3339 timestamp from Syncthing, or `None` if it doesn't parse
 pub fn try_parse_event_time(time_str: &str) -> Option<SystemTime> {
-    DateTime::parse_from_rfc3339(time_str)
-        .ok()
-        .map(SystemTime::from)
+    let time: Timestamp = time_str.parse().ok()?;
+    SystemTime::try_from(time).ok()
 }
 
 /// Public version of parse_event_time for use in other modules
@@ -368,9 +367,8 @@ mod tests {
     fn test_parse_event_time_valid_rfc3339() {
         // Test parsing a valid RFC3339 timestamp from Syncthing
         // Use a dynamically generated timestamp that's always 1 hour in the past
-        use chrono::Utc;
-        let one_hour_ago = Utc::now() - chrono::Duration::hours(1);
-        let timestamp_str = one_hour_ago.to_rfc3339();
+        let one_hour_ago = Timestamp::now() - jiff::SignedDuration::from_hours(1);
+        let timestamp_str = one_hour_ago.to_string();
 
         let parsed = parse_event_time(&timestamp_str);
 
@@ -433,11 +431,8 @@ mod tests {
         let timestamp_str = "2025-01-01T12:00:00.123456789Z";
         let parsed = parse_event_time(timestamp_str);
 
-        // Convert back to check it matches
-        use chrono::DateTime;
-        let dt: chrono::DateTime<chrono::FixedOffset> =
-            DateTime::parse_from_rfc3339(timestamp_str).unwrap();
-        let expected = SystemTime::from(dt);
+        // 2025-01-01T12:00:00Z in seconds since the epoch
+        let expected = SystemTime::UNIX_EPOCH + Duration::new(1_735_732_800, 123_456_789);
 
         // Should be identical (within nanosecond precision)
         let diff = parsed

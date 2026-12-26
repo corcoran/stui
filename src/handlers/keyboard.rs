@@ -1216,8 +1216,10 @@ pub async fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                         .iter()
                         .any(|f| f.id == folder_id && f.folder_type == "receiveonly");
                     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                    let saved =
-                        crate::logic::versions::list_time(&version_time, chrono::Local::now());
+                    let saved = crate::logic::versions::list_time(
+                        &version_time,
+                        &jiff::ZonedDateTime::now(),
+                    );
                     app.model.ui.confirm_action = Some(ConfirmAction::RestoreVersion {
                         trash_can_nested: trash && path.contains('/'),
                         folder_id,

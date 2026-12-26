@@ -2,6 +2,9 @@
 //!
 //! Pure functions for formatting data for human-readable display.
 
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+
 /// Format uptime duration in human-readable format
 ///
 /// Converts seconds into a compact representation showing the two most
@@ -109,44 +112,37 @@ pub fn format_human_size(size: u64) -> String {
     }
 }
 
-/// Format an RFC 3339 timestamp in the given timezone using a chrono format string.
+/// Format an RFC 3339 timestamp in the given timezone using a strftime format string.
 ///
 /// Returns `None` if the input does not parse.
-pub fn format_rfc3339_in<Tz>(rfc3339: &str, tz: &Tz, fmt: &str) -> Option<String>
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
-    chrono::DateTime::parse_from_rfc3339(rfc3339)
-        .ok()
-        .map(|dt| dt.with_timezone(tz).format(fmt).to_string())
+pub fn format_rfc3339_in(rfc3339: &str, tz: &TimeZone, fmt: &str) -> Option<String> {
+    let time: Timestamp = rfc3339.parse().ok()?;
+    Some(time.to_zoned_datetime(tz.clone()).strftime(fmt).to_string())
 }
 
 /// Format an RFC 3339 timestamp in the machine's local timezone.
 pub fn format_rfc3339_local(rfc3339: &str, fmt: &str) -> Option<String> {
-    format_rfc3339_in(rfc3339, &chrono::Local, fmt)
+    format_rfc3339_in(rfc3339, &TimeZone::system(), fmt)
 }
 
 /// Format a `SystemTime` in the given timezone. Out-of-range values format as the Unix epoch.
-pub fn format_system_time_in<Tz>(time: &std::time::SystemTime, tz: &Tz, fmt: &str) -> String
-where
-    Tz: chrono::TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
+pub fn format_system_time_in(time: &std::time::SystemTime, tz: &TimeZone, fmt: &str) -> String {
     use std::time::UNIX_EPOCH;
 
     let secs = time
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let utc = chrono::DateTime::from_timestamp(secs, 0)
-        .unwrap_or_else(|| chrono::DateTime::from_timestamp(0, 0).unwrap());
-    utc.with_timezone(tz).format(fmt).to_string()
+    Timestamp::from_second(secs)
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+        .to_zoned_datetime(tz.clone())
+        .strftime(fmt)
+        .to_string()
 }
 
 /// Format a `SystemTime` in the machine's local timezone.
 pub fn format_system_time_local(time: &std::time::SystemTime, fmt: &str) -> String {
-    format_system_time_in(time, &chrono::Local, fmt)
+    format_system_time_in(time, &TimeZone::system(), fmt)
 }
 
 /// Format an RFC 3339 datetime string as local time (YYYY-MM-DD HH:MM:SS)
@@ -347,8 +343,8 @@ mod tests {
     // LOCAL TIME CONVERSION
     // ========================================
 
-    fn est() -> chrono::FixedOffset {
-        chrono::FixedOffset::west_opt(5 * 3600).unwrap()
+    fn est() -> TimeZone {
+        jiff::tz::offset(-5).to_time_zone()
     }
 
     #[test]

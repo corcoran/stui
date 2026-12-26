@@ -88,11 +88,14 @@ impl App {
 
                 if item.item_type == "FILE_INFO_TYPE_FILE" {
                     // Parse modification time
-                    let mod_time = chrono::DateTime::parse_from_rfc3339(&item.mod_time)
+                    let mod_time = item
+                        .mod_time
+                        .parse::<jiff::Timestamp>()
                         .ok()
-                        .and_then(|dt| {
-                            SystemTime::UNIX_EPOCH
-                                .checked_add(std::time::Duration::from_secs(dt.timestamp() as u64))
+                        .and_then(|time| {
+                            SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(
+                                time.as_second() as u64,
+                            ))
                         })
                         .unwrap_or(SystemTime::UNIX_EPOCH);
 

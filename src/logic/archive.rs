@@ -216,10 +216,10 @@ fn read_tar(
 }
 
 fn format_unix_date(secs: u64) -> Option<String> {
-    let utc = chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, 0)?;
+    let time = jiff::Timestamp::from_second(i64::try_from(secs).ok()?).ok()?;
     Some(
-        utc.with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M")
+        time.to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M")
             .to_string(),
     )
 }

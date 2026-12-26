@@ -11,7 +11,7 @@ fn main() {
         .unwrap_or_else(|| "unknown".to_string());
 
     // Capture build date (YYYY-MM-DD format)
-    let build_date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let build_date = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
 
     // Set environment variables for compile-time access
     println!("cargo:rustc-env=GIT_HASH={}", git_hash);

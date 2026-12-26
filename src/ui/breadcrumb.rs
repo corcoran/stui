@@ -335,7 +335,7 @@ mod tests {
     use crate::logic::formatting::format_rfc3339_in;
 
     fn est_fmt(ts: &str) -> String {
-        let tz = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        let tz = jiff::tz::offset(-5).to_time_zone();
         format_timestamp_with(ts, |t| format_rfc3339_in(t, &tz, "%Y-%m-%d %H:%M"))
     }
 

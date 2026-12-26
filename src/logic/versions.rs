@@ -3,6 +3,8 @@
 use crate::SortMode;
 use crate::api::{BrowseItem, FileVersion, Folder, SyncState};
 use crate::logic::sorting::compare_browse_items;
+use jiff::fmt::temporal::Pieces;
+use jiff::{Timestamp, ZonedDateTime};
 use std::collections::{HashMap, HashSet};
 
 /// Saved versions per path, each list newest first.
@@ -29,13 +31,7 @@ pub fn listable(folder: &Folder) -> bool {
 pub fn newest_first(map: HashMap<String, Vec<FileVersion>>) -> VersionMap {
     map.into_iter()
         .map(|(path, mut versions)| {
-            versions.sort_by_key(|v| {
-                std::cmp::Reverse(
-                    chrono::DateTime::parse_from_rfc3339(&v.version_time)
-                        .ok()
-                        .map(|t| t.timestamp_nanos_opt().unwrap_or(i64::MAX)),
-                )
-            });
+            versions.sort_by_key(|v| std::cmp::Reverse(v.version_time.parse::<Timestamp>().ok()));
             (path, versions)
         })
         .collect()
@@ -44,12 +40,14 @@ pub fn newest_first(map: HashMap<String, Vec<FileVersion>>) -> VersionMap {
 /// Whether `entries` holds a version made at the instant `version_time`. A time that doesn't
 /// parse, on either side, matches nothing.
 pub fn has_version_at(entries: &[FileVersion], version_time: &str) -> bool {
-    let Ok(wanted) = chrono::DateTime::parse_from_rfc3339(version_time) else {
+    let Ok(wanted) = version_time.parse::<Timestamp>() else {
         return false;
     };
-    entries
-        .iter()
-        .any(|v| chrono::DateTime::parse_from_rfc3339(&v.version_time).is_ok_and(|t| t == wanted))
+    entries.iter().any(|v| {
+        v.version_time
+            .parse::<Timestamp>()
+            .is_ok_and(|t| t == wanted)
+    })
 }
 
 pub fn count(map: &VersionMap, path: &str) -> usize {
@@ -150,8 +148,11 @@ pub fn sort_rows(
 
 /// `YYYYMMDD-HHMMSS` of a `versionTime` in its own offset; `None` when it doesn't parse.
 pub fn tag(version_time: &str) -> Option<String> {
-    let time = chrono::DateTime::parse_from_rfc3339(version_time).ok()?;
-    Some(time.format("%Y%m%d-%H%M%S").to_string())
+    // A `Timestamp` drops the offset, and the file name uses the time as written
+    let pieces = Pieces::parse(version_time).ok()?;
+    pieces.offset()?;
+    let time = pieces.date().to_datetime(pieces.time()?);
+    Some(time.strftime("%Y%m%d-%H%M%S").to_string())
 }
 
 /// Relative paths a saved version may be stored under, in the order to try them: the name
@@ -173,19 +174,18 @@ pub fn version_paths(rel_path: &str, version_time: &str) -> Vec<String> {
     ]
 }
 
-/// A time for a list row in this machine's local time; the raw string when it doesn't parse.
-pub fn list_time(time: &str, now: chrono::DateTime<chrono::Local>) -> String {
-    use chrono::Datelike;
-    let Ok(time) = chrono::DateTime::parse_from_rfc3339(time) else {
+/// A time for a list row in the time zone of `now`; the raw string when it doesn't parse.
+pub fn list_time(time: &str, now: &ZonedDateTime) -> String {
+    let Ok(parsed) = time.parse::<Timestamp>() else {
         return time.to_string();
     };
-    let time = time.with_timezone(&chrono::Local);
+    let time = parsed.to_zoned_datetime(now.time_zone().clone());
     let format = if time.year() == now.year() {
         "%b %d %H:%M"
     } else {
         "%Y-%m-%d"
     };
-    time.format(format).to_string()
+    time.strftime(format).to_string()
 }
 
 /// Preview title prefix for version `index` (0-based) of `total`.
@@ -194,7 +194,7 @@ pub fn version_title(
     total: usize,
     version: &FileVersion,
     trash_can: bool,
-    now: chrono::DateTime<chrono::Local>,
+    now: &ZonedDateTime,
 ) -> String {
     let mut title = format!(
         "Version {} of {} · saved {} · ",
@@ -745,32 +745,34 @@ mod tests {
     // TEXT
     // ========================================
 
-    fn local(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> chrono::DateTime<chrono::Local> {
-        use chrono::TimeZone;
-        chrono::Local.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    fn local(y: i16, mo: i8, d: i8, h: i8, mi: i8) -> ZonedDateTime {
+        jiff::civil::date(y, mo, d)
+            .at(h, mi, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .unwrap()
     }
 
-    fn now() -> chrono::DateTime<chrono::Local> {
+    fn now() -> ZonedDateTime {
         local(2026, 11, 28, 12, 0)
     }
 
     #[test]
     fn test_list_time_formats() {
         assert_eq!(
-            list_time(&local(2026, 11, 26, 9, 12).to_rfc3339(), now()),
+            list_time(&local(2026, 11, 26, 9, 12).timestamp().to_string(), &now()),
             "Nov 26 09:12"
         );
         assert_eq!(
-            list_time(&local(2025, 12, 2, 9, 12).to_rfc3339(), now()),
+            list_time(&local(2025, 12, 2, 9, 12).timestamp().to_string(), &now()),
             "2025-12-02"
         );
-        assert_eq!(list_time("bad", now()), "bad");
+        assert_eq!(list_time("bad", &now()), "bad");
     }
 
     fn version() -> FileVersion {
         FileVersion {
-            version_time: local(2026, 11, 26, 9, 12).to_rfc3339(),
-            mod_time: local(2026, 11, 25, 18, 3).to_rfc3339(),
+            version_time: local(2026, 11, 26, 9, 12).timestamp().to_string(),
+            mod_time: local(2026, 11, 25, 18, 3).timestamp().to_string(),
             size: 10,
         }
     }
@@ -778,11 +780,11 @@ mod tests {
     #[test]
     fn test_version_title() {
         assert_eq!(
-            version_title(0, 3, &version(), false, now()),
+            version_title(0, 3, &version(), false, &now()),
             "Version 1 of 3 · saved Nov 26 09:12 · modified Nov 25 18:03 · "
         );
         assert_eq!(
-            version_title(0, 1, &version(), true, now()),
+            version_title(0, 1, &version(), true, &now()),
             "Version 1 of 1 · saved Nov 26 09:12 · "
         );
     }

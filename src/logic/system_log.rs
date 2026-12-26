@@ -200,10 +200,12 @@ pub fn visible(lines: &[LogLine], filter: LogFilter) -> Vec<usize> {
 pub fn poll_since(lines: &[LogLine]) -> Option<String> {
     let newest = lines
         .iter()
-        .filter_map(|line| chrono::DateTime::parse_from_rfc3339(&line.when).ok())
+        .filter_map(|line| line.when.parse::<jiff::Timestamp>().ok())
         .max()?;
-    let before = newest.checked_sub_signed(chrono::Duration::milliseconds(1))?;
-    Some(before.to_rfc3339())
+    let before = newest
+        .checked_sub(jiff::SignedDuration::from_millis(1))
+        .ok()?;
+    Some(before.to_string())
 }
 
 /// False only for a version known to be older than 2.0
@@ -619,7 +621,7 @@ mod tests {
             .collect();
         assert_eq!(
             poll_since(&lines).as_deref(),
-            Some("2026-01-01T11:59:59.999+00:00")
+            Some("2026-01-01T11:59:59.999Z")
         );
         assert_eq!(poll_since(&[]), None);
         assert_eq!(poll_since(&[line_at("junk", "INF", "m")]), None);
@@ -633,13 +635,13 @@ mod tests {
         ];
         assert_eq!(
             poll_since(&lines).as_deref(),
-            Some("2026-01-01T08:59:59.999+00:00")
+            Some("2026-01-01T08:59:59.999Z")
         );
     }
 
     /// What Syncthing sends: everything from the first line newer than `since`
     fn served(log: &[LogLine], since: Option<String>) -> Vec<LogLine> {
-        let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+        let time = |s: &str| s.parse::<jiff::Timestamp>().unwrap();
         let first = log
             .iter()
             .position(|l| since.as_deref().is_none_or(|s| time(&l.when) > time(s)));

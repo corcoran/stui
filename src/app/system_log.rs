@@ -226,7 +226,7 @@ mod tests {
         app.poll_system_log();
         assert_eq!(
             sent(&mut rx),
-            Some((1, Some("2026-01-01T10:00:08.999+00:00".to_string())))
+            Some((1, Some("2026-01-01T10:00:08.999Z".to_string())))
         );
         assert!(log(&mut app).in_flight);
         assert!(log(&mut app).last_request.elapsed() < Duration::from_secs(1));
