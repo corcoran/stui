@@ -107,7 +107,7 @@ sudo cp target/release/stui /usr/local/bin/
 Optional: build with `--features chafa` for much better image previews in terminals without a graphics protocol, rendered with [chafa](https://hpjansson.org/chafa/) instead of plain half-blocks. This links libchafa dynamically, so it must be installed (e.g. `pacman -S chafa`, `apt install libchafa-dev`) both when building and when running.
 
 ### Prerequisites
-- Rust 1.70+ (install via [rustup](https://rustup.rs/))
+- Rust 1.90+ (install via [rustup](https://rustup.rs/))
 - A running Syncthing instance (local or remote)
 
 ## Configuration
